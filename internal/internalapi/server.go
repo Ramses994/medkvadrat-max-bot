@@ -2,8 +2,11 @@ package internalapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -11,14 +14,18 @@ import (
 	"time"
 )
 
+const maxDeliverBodyBytes = 8192
+
 // Messenger sends a cold message to a MAX user by user_id.
 type Messenger interface {
 	SendToUser(ctx context.Context, userID int64, text string) error
 }
 
-// LinkStore looks up confirmed MAX bindings by phone.
+// LinkStore looks up confirmed MAX bindings by phone within an allowlist of patients.
 type LinkStore interface {
-	VerifiedByPhone(phone string) (*Link, error)
+	// VerifiedByPhone returns the newest confirmed link for phone whose patient_id is in allowed.
+	// Tie-break: verified_at DESC, user_id DESC.
+	VerifiedByPhone(phone string, allowedPatientIDs []int64) (*Link, error)
 }
 
 // Link is the subset of a verified user_links row needed for OTP delivery.
@@ -37,9 +44,10 @@ type Server struct {
 }
 
 type deliverBody struct {
-	Phone      string `json:"phone"`
-	Code       string `json:"code"`
-	TTLSeconds int    `json:"ttl_seconds"`
+	Phone             string  `json:"phone"`
+	Code              string  `json:"code"`
+	TTLSeconds        int     `json:"ttl_seconds"`
+	AllowedPatientIDs []int64 `json:"allowed_patient_ids"`
 }
 
 type envelope struct {
@@ -117,17 +125,34 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
 		return
 	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxDeliverBodyBytes)
 	var body deliverBody
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "VALIDATION", "Тело запроса слишком большое")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "VALIDATION", "Невалидный JSON")
 		return
 	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "Лишние данные после JSON")
+		return
+	}
+
 	phone := strings.TrimSpace(body.Phone)
 	code := strings.TrimSpace(body.Code)
 	if phone == "" || code == "" {
 		writeErr(w, http.StatusBadRequest, "VALIDATION", "phone и code обязательны")
+		return
+	}
+	allowed := normalizeAllowedIDs(body.AllowedPatientIDs)
+	if len(allowed) == 0 {
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "allowed_patient_ids обязателен")
 		return
 	}
 	ttl := body.TTLSeconds
@@ -135,9 +160,9 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 		ttl = 300
 	}
 
-	link, err := s.Store.VerifiedByPhone(phone)
+	link, err := s.Store.VerifiedByPhone(phone, allowed)
 	if err != nil {
-		s.logf("otp deliver lookup failed: %v", err)
+		s.logf("otp deliver lookup failed class=storage_error")
 		writeErr(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}
@@ -158,12 +183,33 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 	sendCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	if err := s.Messenger.SendToUser(sendCtx, link.UserID, text); err != nil {
-		s.logf("otp deliver send failed user=%d: %v", link.UserID, err)
+		kind, status := classifySendError(err)
+		s.logf("otp deliver send failed class=%s status=%d user_id=%d patient_id=%d", kind, status, link.UserID, link.PatientID)
 		writeErr(w, http.StatusBadGateway, "MAX_UNAVAILABLE", "MAX временно недоступен")
 		return
 	}
-	s.logf("otp deliver sent user=%d patient_id=%d", link.UserID, link.PatientID)
-	writeOK(w, map[string]any{"delivered": true})
+	s.logf("otp deliver sent user_id=%d patient_id=%d", link.UserID, link.PatientID)
+	writeOK(w, map[string]any{
+		"delivered":  true,
+		"patient_id": link.PatientID,
+		"user_id":    link.UserID,
+	})
+}
+
+func normalizeAllowedIDs(ids []int64) []int64 {
+	out := make([]int64, 0, len(ids))
+	seen := map[int64]struct{}{}
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 func (s *Server) authorized(r *http.Request) bool {
@@ -175,7 +221,16 @@ func (s *Server) authorized(r *http.Request) bool {
 	if !strings.HasPrefix(h, pfx) {
 		return false
 	}
-	return strings.TrimSpace(h[len(pfx):]) == s.Token
+	got := strings.TrimSpace(h[len(pfx):])
+	if got == "" {
+		return false
+	}
+	a := []byte(got)
+	b := []byte(s.Token)
+	if len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare(a, b) == 1
 }
 
 func (s *Server) logf(format string, args ...any) {
@@ -192,8 +247,8 @@ func writeOK(w http.ResponseWriter, data map[string]any) {
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, envelope{
-		Success: false,
-		Error:   msg,
+		Success:      false,
+		Error:        code,
 		ErrorDetails: &errorDetails{Code: code, Message: msg},
 	})
 }

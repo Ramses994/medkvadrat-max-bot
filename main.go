@@ -138,8 +138,8 @@ func main() {
 // linkStore adapts storage.Storage to internalapi.LinkStore.
 type linkStore struct{ s *storage.Storage }
 
-func (l linkStore) VerifiedByPhone(phone string) (*internalapi.Link, error) {
-	u, err := l.s.VerifiedByPhone(phone)
+func (l linkStore) VerifiedByPhone(phone string, allowed []int64) (*internalapi.Link, error) {
+	u, err := l.s.VerifiedByPhone(phone, allowed)
 	if err != nil || u == nil {
 		return nil, err
 	}

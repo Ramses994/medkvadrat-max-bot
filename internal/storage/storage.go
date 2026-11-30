@@ -218,19 +218,44 @@ func (s *Storage) Close() error {
 	return s.db.Close()
 }
 
-// VerifiedByPhone returns the most recently verified link for the phone (verified_at set, patient_id > 0).
-// Returns nil, nil if none.
-func (s *Storage) VerifiedByPhone(phone string) (*UserLink, error) {
+// VerifiedByPhone returns the newest confirmed link for phone whose patient_id is in allowed.
+// Policy when several confirmed MAX accounts share a phone: ORDER BY verified_at DESC, user_id DESC
+// (stable tie-breaker on equal verified_at). Returns nil, nil if none match.
+func (s *Storage) VerifiedByPhone(phone string, allowedPatientIDs []int64) (*UserLink, error) {
 	phone = strings.TrimSpace(phone)
-	if phone == "" {
+	if phone == "" || len(allowedPatientIDs) == 0 {
 		return nil, nil
 	}
-	row := s.db.QueryRow(`
+	allowed := make([]int64, 0, len(allowedPatientIDs))
+	seen := map[int64]struct{}{}
+	for _, id := range allowedPatientIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		allowed = append(allowed, id)
+	}
+	if len(allowed) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(allowed))
+	args := make([]any, 0, 1+len(allowed))
+	args = append(args, phone)
+	for i, id := range allowed {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	q := `
 		SELECT user_id, patient_id, phone, full_name, created_at, verified_at
 		FROM user_links
 		WHERE phone = ? AND patient_id > 0 AND verified_at IS NOT NULL AND verified_at != ''
-		ORDER BY verified_at DESC
-		LIMIT 1`, phone)
+		  AND patient_id IN (` + strings.Join(placeholders, ",") + `)
+		ORDER BY verified_at DESC, user_id DESC
+		LIMIT 1`
+	row := s.db.QueryRow(q, args...)
 
 	var u UserLink
 	var verified sql.NullString

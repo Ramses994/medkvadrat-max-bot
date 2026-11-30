@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -251,38 +253,61 @@ func (c *Client) SendContactRequest(ctx context.Context, chatID int64, text, but
 	return c.do(req, nil)
 }
 
+// APIError is a log-safe classification of a MAX platform failure (no raw message body).
+type APIError struct {
+	Kind   string // max_api_4xx | max_api_5xx | max_timeout | max_network_error
+	Status int
+}
+
+func (e *APIError) Error() string {
+	if e == nil {
+		return "MAX API error"
+	}
+	if e.Status > 0 {
+		return fmt.Sprintf("MAX API %s status=%d", e.Kind, e.Status)
+	}
+	return "MAX API " + e.Kind
+}
+
 // do — общий ход: авторизация, запрос, чтение тела, разбор ошибок.
 // ВАЖНО: MAX ждёт заголовок "Authorization: <token>" БЕЗ префикса "Bearer".
+// Сырое поле message из ответа MAX в ошибку и логи не попадает.
 func (c *Client) do(req *http.Request, out interface{}) error {
 	req.Header.Set("Authorization", c.token)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("HTTP: %w", err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return &APIError{Kind: "max_timeout"}
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return &APIError{Kind: "max_timeout"}
+		}
+		return &APIError{Kind: "max_network_error"}
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("чтение тела: %w", err)
+		return &APIError{Kind: "max_network_error"}
 	}
 
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("MAX API %d", resp.StatusCode)
+		kind := "max_api_4xx"
+		if resp.StatusCode >= 500 {
+			kind = "max_api_5xx"
+		}
+		return &APIError{Kind: kind, Status: resp.StatusCode}
 	}
 
 	var envelope struct {
-		Success *bool  `json:"success"`
-		Message string `json:"message"`
+		Success *bool `json:"success"`
 	}
 	if len(data) > 0 {
 		_ = json.Unmarshal(data, &envelope)
 		if envelope.Success != nil && !*envelope.Success {
-			msg := envelope.Message
-			if msg == "" {
-				msg = "unspecified"
-			}
-			return fmt.Errorf("MAX API success=false: %s", msg)
+			return &APIError{Kind: "max_api_4xx", Status: resp.StatusCode}
 		}
 	}
 
