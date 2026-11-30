@@ -127,6 +127,10 @@ func New(path string) (*Storage, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_user_links_phone_verified ON user_links(phone, verified_at)`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("индекс user_links phone: %w", err)
+	}
 	if err := checkRequiredColumns(db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -212,6 +216,35 @@ func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
 
 func (s *Storage) Close() error {
 	return s.db.Close()
+}
+
+// VerifiedByPhone returns the most recently verified link for the phone (verified_at set, patient_id > 0).
+// Returns nil, nil if none.
+func (s *Storage) VerifiedByPhone(phone string) (*UserLink, error) {
+	phone = strings.TrimSpace(phone)
+	if phone == "" {
+		return nil, nil
+	}
+	row := s.db.QueryRow(`
+		SELECT user_id, patient_id, phone, full_name, created_at, verified_at
+		FROM user_links
+		WHERE phone = ? AND patient_id > 0 AND verified_at IS NOT NULL AND verified_at != ''
+		ORDER BY verified_at DESC
+		LIMIT 1`, phone)
+
+	var u UserLink
+	var verified sql.NullString
+	err := row.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &verified)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if verified.Valid {
+		u.VerifiedAt = verified.String
+	}
+	return &u, nil
 }
 
 // GetByUserID — вернёт nil, nil если связки нет (важно: не ошибка).
