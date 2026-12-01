@@ -1,0 +1,190 @@
+package internalapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
+)
+
+type memStore struct {
+	link *Link
+	err  error
+	got  []int64
+}
+
+func (m *memStore) VerifiedByPhone(_ string, allowed []int64) (*Link, error) {
+	m.got = append([]int64(nil), allowed...)
+	return m.link, m.err
+}
+
+type memMsg struct {
+	userID int64
+	text   string
+	err    error
+	calls  int
+}
+
+func (m *memMsg) SendToUser(_ context.Context, userID int64, text string) error {
+	m.calls++
+	m.userID = userID
+	m.text = text
+	return m.err
+}
+
+func TestDeliver_Unauthorized(t *testing.T) {
+	srv := &Server{Token: "secret", Store: &memStore{}, Messenger: &memMsg{}}
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", strings.NewReader(`{"phone":"79990000000","code":"123456","allowed_patient_ids":[1]}`))
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestDeliver_WrongToken(t *testing.T) {
+	srv := &Server{Token: "secret", Store: &memStore{link: &Link{UserID: 1, PatientID: 1}}, Messenger: &memMsg{}}
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", strings.NewReader(`{"phone":"7999","code":"1","allowed_patient_ids":[1]}`))
+	req.Header.Set("Authorization", "Bearer wrongtok")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d", w.Code)
+	}
+}
+
+func TestDeliver_NotLinked(t *testing.T) {
+	srv := &Server{Token: "secret", Store: &memStore{}, Messenger: &memMsg{}}
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", strings.NewReader(`{"phone":"79990000000","code":"123456","ttl_seconds":300,"allowed_patient_ids":[10]}`))
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var env envelope
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil || env.Error != "MAX_NOT_LINKED" {
+		t.Fatalf("body=%s err=%v", w.Body.String(), err)
+	}
+}
+
+func TestDeliver_EmptyAllowed(t *testing.T) {
+	srv := &Server{Token: "secret", Store: &memStore{}, Messenger: &memMsg{}}
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", strings.NewReader(`{"phone":"7999","code":"1","allowed_patient_ids":[]}`))
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d", w.Code)
+	}
+}
+
+func TestDeliver_Success(t *testing.T) {
+	msg := &memMsg{}
+	store := &memStore{link: &Link{UserID: 42, PatientID: 10, Phone: "79990000000"}}
+	srv := &Server{Token: "secret", Store: store, Messenger: msg}
+	body, _ := json.Marshal(deliverBody{Phone: "79990000000", Code: "654321", TTLSeconds: 300, AllowedPatientIDs: []int64{10, 20}})
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if msg.calls != 1 || msg.userID != 42 || !strings.Contains(msg.text, "654321") {
+		t.Fatalf("send=%+v", msg)
+	}
+	var env envelope
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Data["delivered"] != true || env.Data["patient_id"].(float64) != 10 || env.Data["user_id"].(float64) != 42 {
+		t.Fatalf("data=%v", env.Data)
+	}
+	if strings.Contains(w.Body.String(), "654321") {
+		t.Fatal("response must not echo the code")
+	}
+}
+
+func TestDeliver_BodyTooLarge(t *testing.T) {
+	srv := &Server{Token: "secret", Store: &memStore{}, Messenger: &memMsg{}}
+	// Known field with a huge value so MaxBytesReader trips (not DisallowUnknownFields / short syntax).
+	huge := []byte(`{"phone":"` + strings.Repeat("1", maxDeliverBodyBytes) + `","code":"1","allowed_patient_ids":[1]}`)
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", bytes.NewReader(huge))
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status=%d body=%s len=%d", w.Code, w.Body.String(), len(huge))
+	}
+}
+
+func TestDeliver_TrailingJSON(t *testing.T) {
+	srv := &Server{Token: "secret", Store: &memStore{}, Messenger: &memMsg{}}
+	raw := `{"phone":"7999","code":"1","allowed_patient_ids":[1]}{"x":1}`
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", strings.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestDeliver_SendFailDoesNotLogRawMessage(t *testing.T) {
+	var buf bytes.Buffer
+	srv := &Server{
+		Token:     "secret",
+		Store:     &memStore{link: &Link{UserID: 42, PatientID: 10}},
+		Messenger: &memMsg{err: &maxclient.APIError{Kind: "max_api_5xx", Status: 503}},
+		Log:       log.New(&buf, "", 0),
+	}
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", strings.NewReader(`{"phone":"7999","code":"secret-otp","allowed_patient_ids":[10]}`))
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d", w.Code)
+	}
+	out := buf.String()
+	if strings.Contains(out, "secret-otp") || strings.Contains(out, "raw message") {
+		t.Fatalf("log leaked: %s", out)
+	}
+	if !strings.Contains(out, "class=max_api_5xx") || !strings.Contains(out, "user_id=42") {
+		t.Fatalf("log=%s", out)
+	}
+}
+
+func TestHealthz(t *testing.T) {
+	srv := &Server{Token: "secret"}
+	req := httptest.NewRequest(http.MethodGet, "/internal/healthz", nil)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Body.String() != "ok" {
+		t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+	}
+}
+
+func TestClassifySendError(t *testing.T) {
+	kind, st := classifySendError(&maxclient.APIError{Kind: "max_api_4xx", Status: 400})
+	if kind != "max_api_4xx" || st != 400 {
+		t.Fatalf("%s %d", kind, st)
+	}
+	kind, _ = classifySendError(context.DeadlineExceeded)
+	if kind != "max_timeout" {
+		t.Fatalf("%s", kind)
+	}
+	kind, _ = classifySendError(errors.New("other"))
+	if kind != "max_network_error" {
+		t.Fatalf("%s", kind)
+	}
+	_ = io.EOF
+}

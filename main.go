@@ -11,6 +11,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/consenttext"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/handlers"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/internalapi"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/linkallow"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/notices"
@@ -113,9 +114,36 @@ func main() {
 		log.Println("Уведомления о новых записях включены (тик 60s)")
 	}
 
+	if cfg.BotInternalToken == "" {
+		log.Println("BOT_INTERNAL_TOKEN пуст — внутренний OTP HTTP отключён")
+	} else {
+		otpSrv := &internalapi.Server{
+			Token:     cfg.BotInternalToken,
+			Store:     linkStore{store},
+			Messenger: mc,
+		}
+		go func() {
+			log.Printf("Внутренний OTP HTTP на %s", cfg.InternalListen)
+			if err := otpSrv.ListenAndServe(ctx, cfg.InternalListen); err != nil {
+				log.Printf("internal OTP HTTP: %v", err)
+			}
+		}()
+	}
+
 	log.Println("Long polling запущен. Ctrl+C для остановки.")
 	runLongPolling(ctx, mc, h)
 	log.Println("Остановка завершена")
+}
+
+// linkStore adapts storage.Storage to internalapi.LinkStore.
+type linkStore struct{ s *storage.Storage }
+
+func (l linkStore) VerifiedByPhone(phone string, allowed []int64) (*internalapi.Link, error) {
+	u, err := l.s.VerifiedByPhone(phone, allowed)
+	if err != nil || u == nil {
+		return nil, err
+	}
+	return &internalapi.Link{UserID: u.UserID, PatientID: u.PatientID, Phone: u.Phone}, nil
 }
 
 type textSender struct{ c *maxclient.Client }
