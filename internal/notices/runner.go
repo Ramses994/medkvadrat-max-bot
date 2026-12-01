@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/reminders"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
@@ -37,6 +38,7 @@ type Runner struct {
 	LinkAllow     []int64
 	LinkAllowAll  bool
 	ReminderAllow []int64
+	Policy        *policy.Manager
 	Now           func() time.Time
 	Linked        func(userID, patientID int64) (bool, error)
 }
@@ -63,7 +65,12 @@ func (r *Runner) Tick(ctx context.Context) {
 		r.flushOutbox(ctx, now)
 		return
 	}
-	targets := reminders.BookingAudience(linked, r.linkAllow(linked), r.ReminderAllow)
+	var targets []int64
+	if r.Policy != nil {
+		targets = r.Policy.AudienceForBookings(linked)
+	} else {
+		targets = reminders.BookingAudience(linked, r.linkAllow(linked), r.ReminderAllow)
+	}
 	if len(targets) == 0 {
 		r.flushOutbox(ctx, now)
 		return

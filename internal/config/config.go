@@ -30,6 +30,8 @@ type Config struct {
 
 	InternalListen   string
 	BotInternalToken string
+
+	PilotPolicyPoll time.Duration
 }
 
 func Load() (*Config, error) {
@@ -78,7 +80,28 @@ func Load() (*Config, error) {
 	cfg.InternalListen = envDefault("INTERNAL_LISTEN", ":8081")
 	cfg.BotInternalToken = strings.TrimSpace(os.Getenv("BOT_INTERNAL_TOKEN"))
 
+	pollSec, err := envIntDefault("PILOT_POLICY_POLL_SEC", 60)
+	if err != nil {
+		return nil, fmt.Errorf("PILOT_POLICY_POLL_SEC: %w", err)
+	}
+	if pollSec <= 0 {
+		pollSec = 60
+	}
+	cfg.PilotPolicyPoll = time.Duration(pollSec) * time.Second
+
 	return cfg, nil
+}
+
+func envIntDefault(key string, def int) (int, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def, nil
+	}
+	var n int
+	if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func parseCSVInt64s(raw string) []int64 {

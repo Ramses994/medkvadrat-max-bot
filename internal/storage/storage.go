@@ -345,6 +345,34 @@ func (s *Storage) IsLinked(userID, patientID int64) (bool, error) {
 	return n > 0, nil
 }
 
+// AllLinksByPatientID returns every user_links row for a patient (verified or pending).
+func (s *Storage) AllLinksByPatientID(patientID int64) ([]UserLink, error) {
+	if patientID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT user_id, patient_id, phone, full_name, created_at, verified_at
+		FROM user_links WHERE patient_id = ?`, patientID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []UserLink
+	for rows.Next() {
+		var u UserLink
+		var verified sql.NullString
+		if err := rows.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &verified); err != nil {
+			return nil, err
+		}
+		if verified.Valid {
+			u.VerifiedAt = verified.String
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 // UsersByPatientID returns all MAX users linked to a Medialog patient (family accounts).
 func (s *Storage) UsersByPatientID(patientID int64) ([]UserLink, error) {
 	if patientID <= 0 {
