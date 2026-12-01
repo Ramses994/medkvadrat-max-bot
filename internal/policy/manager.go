@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
@@ -29,21 +30,30 @@ type Manager struct {
 
 	snapshot *gateway.PilotBotPolicy
 
-	purgeAfterFirst bool
-	OnLinkAllow     func(linkallow.Set)
+	// publishedLink is an immutable snapshot for handlers (race-safe).
+	publishedLink atomic.Value // linkallow.Set
+
+	OnLinkAllow func(linkallow.Set)
 }
 
 func NewManager(fetcher Fetcher, store *storage.Storage, envLink, envReminder []int64, linkAll bool) *Manager {
-	return &Manager{
+	m := &Manager{
 		fetcher:     fetcher,
 		store:       store,
 		envLink:     envLink,
 		envReminder: envReminder,
 		linkAll:     linkAll,
 	}
+	m.publishedLink.Store(m.effectiveLinkLocked())
+	return m
 }
 
 func (m *Manager) LinkAllowSet() linkallow.Set {
+	if v := m.publishedLink.Load(); v != nil {
+		if s, ok := v.(linkallow.Set); ok {
+			return s
+		}
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.effectiveLinkLocked()
@@ -71,11 +81,11 @@ func (m *Manager) NotificationsDisabledIDs() []int64 {
 func (m *Manager) SyncOnce(ctx context.Context) {
 	pol, err := m.fetcher.GetPilotBotPolicy(ctx)
 	if err != nil {
-		log.Printf("pilot policy: fetch: %v", err)
+		log.Printf("pilot policy: class=pilot_policy_fetch_failed")
 		return
 	}
 	if !acceptSnapshot(pol, m.baselineNonEmpty()) {
-		log.Printf("pilot policy: rejected update (empty bot_link_allowlist)")
+		log.Printf("pilot policy: class=pilot_policy_rejected")
 		return
 	}
 
@@ -83,30 +93,17 @@ func (m *Manager) SyncOnce(ctx context.Context) {
 	copyPol := pol
 	m.snapshot = &copyPol
 	linkSet := m.effectiveLinkLocked()
-	m.mu.Unlock()
-
-	unlinked := m.applyRevocations(ctx, pol.RevokedPatients)
-	if unlinked > 0 {
-		log.Printf("pilot policy: revoked unlinked %d user(s)", unlinked)
-	}
-
-	m.mu.Lock()
-	if !m.purgeAfterFirst {
-		if !linkSet.Empty() && !linkSet.All() {
-			n, err := m.store.PurgeLinksOutsideAllowlist(linkSet)
-			if err != nil {
-				log.Printf("pilot policy: purge outside allowlist: %v", err)
-			} else if n > 0 {
-				log.Printf("pilot policy: purge outside allowlist: removed %d", n)
-			}
-		}
-		m.purgeAfterFirst = true
-	}
 	on := m.OnLinkAllow
 	m.mu.Unlock()
 
+	m.publishedLink.Store(linkSet)
 	if on != nil {
 		on(linkSet)
+	}
+
+	unlinked := m.applyRevocations(ctx, pol.RevokedPatients)
+	if unlinked > 0 {
+		log.Printf("pilot policy: revoked unlinked=%d", unlinked)
 	}
 }
 
@@ -127,10 +124,10 @@ func (m *Manager) baselineNonEmpty() bool {
 
 // acceptSnapshot reports whether bot_link_allowlist is safe to store as the sole policy source.
 func acceptSnapshot(pol gateway.PilotBotPolicy, baselineNonEmpty bool) bool {
-	if len(pol.BotLinkAllowlist) == 0 && baselineNonEmpty {
+	if len(pol.BotLinkAllowlist) == 0 {
 		return false
 	}
-	if len(pol.BotLinkAllowlist) == 0 {
+	if baselineNonEmpty && len(pol.BotLinkAllowlist) == 0 {
 		return false
 	}
 	return true
@@ -159,24 +156,16 @@ func (m *Manager) applyRevocations(ctx context.Context, revoked []gateway.Revoke
 		}
 		revokedAt, err := time.Parse(time.RFC3339, rev.RevokedAt)
 		if err != nil {
-			log.Printf("pilot policy: patient_id=%d bad revoked_at: %v", rev.PatientID, err)
+			// Never log parse err / raw revoked_at (may contain phone/code).
+			log.Printf("pilot policy: class=pilot_policy_parse_failed patient_id=%d", rev.PatientID)
 			continue
 		}
-		links, err := m.store.AllLinksByPatientID(rev.PatientID)
+		removed, err := m.store.UnlinkRevokedBefore(rev.PatientID, revokedAt)
 		if err != nil {
-			log.Printf("pilot policy: patient_id=%d links: %v", rev.PatientID, err)
+			log.Printf("pilot policy: class=pilot_policy_unlink_failed patient_id=%d", rev.PatientID)
 			continue
 		}
-		for _, link := range links {
-			if !revokedAt.After(link.CreatedAt) {
-				continue
-			}
-			if err := m.store.Unlink(link.UserID); err != nil {
-				log.Printf("pilot policy: unlink user_id=%d patient_id=%d: %v", link.UserID, rev.PatientID, err)
-				continue
-			}
-			n++
-		}
+		n += removed
 	}
 	return n
 }

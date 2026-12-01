@@ -222,7 +222,11 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 	if !ok {
 		return "unlinked", false
 	}
-	if len(reminders.BookingAudience([]int64{it.PatientID}, r.linkAllow([]int64{it.PatientID}), r.ReminderAllow)) == 0 {
+	if r.Policy != nil {
+		if len(r.Policy.AudienceForBookings([]int64{it.PatientID})) == 0 {
+			return "not_allowed", false
+		}
+	} else if len(reminders.BookingAudience([]int64{it.PatientID}, r.linkAllow([]int64{it.PatientID}), r.ReminderAllow)) == 0 {
 		return "not_allowed", false
 	}
 	live, err := r.Gateway.BookingByPlanningID(ctx, it.PlanningID)

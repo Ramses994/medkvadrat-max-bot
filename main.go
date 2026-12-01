@@ -62,8 +62,6 @@ func main() {
 	defer cancel()
 
 	policyMgr := policy.NewManager(gw, store, cfg.BotLinkAllowlistPatients, cfg.ReminderAllowlistPatients, cfg.BotLinkAllowAll)
-	go policy.Start(ctx, cfg.PilotPolicyPoll, policyMgr)
-	log.Printf("pilot policy sync started (tick %s)", cfg.PilotPolicyPoll)
 
 	me, err := mc.GetMe(ctx)
 	if err != nil {
@@ -74,8 +72,9 @@ func main() {
 
 	h := handlers.New(mc, gw, store)
 	h.LinkAllow = linkAllow
+	h.LinkAllowGet = policyMgr.LinkAllowSet
 	policyMgr.OnLinkAllow = func(s linkallow.Set) {
-		linkAllow = s
+		// Keep env bootstrap field in sync for tests/tools that still read LinkAllow.
 		h.LinkAllow = s
 	}
 	h.KeyboardDebug = cfg.KeyboardDebug
@@ -124,6 +123,10 @@ func main() {
 		})
 		log.Println("Уведомления о новых записях включены (тик 60s)")
 	}
+
+	// Start policy poll only after handlers/runners are wired (OnLinkAllow / LinkAllowGet).
+	go policy.Start(ctx, cfg.PilotPolicyPoll, policyMgr)
+	log.Printf("pilot policy sync started (tick %s)", cfg.PilotPolicyPoll)
 
 	if cfg.BotInternalToken == "" {
 		log.Println("BOT_INTERNAL_TOKEN пуст — внутренний OTP HTTP отключён")

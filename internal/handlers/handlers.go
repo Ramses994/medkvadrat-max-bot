@@ -23,10 +23,12 @@ const (
 )
 
 type Handler struct {
-	max            maxAPI
-	gateway        gatewayAPI
-	storage        *storage.Storage
-	LinkAllow      linkallow.Set
+	max       maxAPI
+	gateway   gatewayAPI
+	storage   *storage.Storage
+	LinkAllow linkallow.Set
+	// LinkAllowGet, when set, is the race-safe source of the current allowlist snapshot.
+	LinkAllowGet   func() linkallow.Set
 	KeyboardDebug  bool
 	ContactDebug   bool
 	BotToken       string
@@ -36,6 +38,16 @@ type Handler struct {
 	ServiceVersion string
 	AdsVersion     string
 	Now            func() time.Time
+}
+
+func (h *Handler) effectiveLinkAllow() linkallow.Set {
+	if h != nil && h.LinkAllowGet != nil {
+		return h.LinkAllowGet()
+	}
+	if h == nil {
+		return linkallow.Set{}
+	}
+	return h.LinkAllow
 }
 
 func New(mc *maxclient.Client, gw *gateway.Client, st *storage.Storage) *Handler {
@@ -182,7 +194,7 @@ func hasContact(m *maxclient.Message) bool {
 
 func (h *Handler) sendWelcome(ctx context.Context, chatID int64, link *storage.UserLink) error {
 	if link.Verified() {
-		if !h.LinkAllow.Allowed(link.PatientID) {
+		if !h.effectiveLinkAllow().Allowed(link.PatientID) {
 			return h.sendTestMode(ctx, chatID)
 		}
 		return h.max.SendMessage(ctx, chatID, fmt.Sprintf(
@@ -217,7 +229,7 @@ func (h *Handler) handleAuthentication(ctx context.Context, chatID, userID int64
 	}
 
 	allAdults := filterAdults(h.today(), found)
-	adults := filterAllowedPatients(h.LinkAllow, allAdults)
+	adults := filterAllowedPatients(h.effectiveLinkAllow(), allAdults)
 	log.Printf("link attempt user=%d found=%d adults=%d allowed_adults=%d", userID, len(found), len(allAdults), len(adults))
 	if len(found) == 0 {
 		h.logLink(userID, 0, "no_patient")
@@ -230,7 +242,7 @@ func (h *Handler) handleAuthentication(ctx context.Context, chatID, userID int64
 		}
 		return h.askWhichAdult(ctx, chatID, userID, phone, adults)
 	}
-	patients := filterAllowedPatients(h.LinkAllow, found)
+	patients := filterAllowedPatients(h.effectiveLinkAllow(), found)
 	if len(patients) == 0 {
 		h.logLink(userID, 0, "not_allowed")
 		return h.sendTestMode(ctx, chatID)
@@ -337,7 +349,7 @@ func (h *Handler) reshowPendingAdults(ctx context.Context, chatID, userID int64,
 		return h.max.SendMessage(ctx, chatID, "Ошибка связи с сервером. Попробуйте позже.")
 	}
 	allAdults := filterAdults(h.today(), found)
-	adults := filterAllowedPatients(h.LinkAllow, allAdults)
+	adults := filterAllowedPatients(h.effectiveLinkAllow(), allAdults)
 	if len(allAdults) < 2 || len(adults) == 0 {
 		_ = h.storage.DeletePendingChoice(userID)
 		return h.max.SendMessage(ctx, chatID, "Этот профиль больше недоступен по этому номеру. Отправьте другую цифру или «Сменить номер».")
@@ -351,7 +363,7 @@ func (h *Handler) askBirthDate(ctx context.Context, chatID, userID int64, phone 
 		log.Printf("gateway.SearchByPhone user=%d: %v", userID, err)
 		return h.max.SendMessage(ctx, chatID, "Ошибка связи с сервером. Попробуйте позже.")
 	}
-	for _, p := range filterAllowedPatients(h.LinkAllow, found) {
+	for _, p := range filterAllowedPatients(h.effectiveLinkAllow(), found) {
 		if int64(p.PatientID) != selectedID || !adult(p.BirthDate, h.today()) {
 			continue
 		}
@@ -376,14 +388,14 @@ func (h *Handler) confirmBirth(ctx context.Context, chatID, userID int64, phone 
 		return h.max.SendMessage(ctx, chatID, "Ошибка связи с сервером. Попробуйте позже.")
 	}
 	var selected *gateway.Patient
-	for _, p := range filterAllowedPatients(h.LinkAllow, found) {
+	for _, p := range filterAllowedPatients(h.effectiveLinkAllow(), found) {
 		if int64(p.PatientID) == selectedID {
 			cp := p
 			selected = &cp
 			break
 		}
 	}
-	if selected == nil || !h.LinkAllow.Allowed(selectedID) {
+	if selected == nil || !h.effectiveLinkAllow().Allowed(selectedID) {
 		_ = h.storage.DeletePendingChoice(userID)
 		return h.max.SendMessage(ctx, chatID, "Этот профиль больше недоступен по этому номеру. Отправьте другую цифру или «Сменить номер».")
 	}
@@ -469,7 +481,7 @@ func (h *Handler) sendLabPanels(ctx context.Context, chatID int64, link *storage
 	if !link.Verified() {
 		return h.askContact(ctx, chatID, contactGreeting)
 	}
-	if !h.LinkAllow.Allowed(link.PatientID) {
+	if !h.effectiveLinkAllow().Allowed(link.PatientID) {
 		return h.sendTestMode(ctx, chatID)
 	}
 	found, err := h.gateway.SearchByPhone(ctx, link.Phone)
@@ -478,7 +490,7 @@ func (h *Handler) sendLabPanels(ctx context.Context, chatID int64, link *storage
 		return h.max.SendMessage(ctx, chatID, "Не удалось загрузить анализы. Попробуйте через минуту.")
 	}
 	still := false
-	for _, p := range filterAdults(h.today(), filterAllowedPatients(h.LinkAllow, found)) {
+	for _, p := range filterAdults(h.today(), filterAllowedPatients(h.effectiveLinkAllow(), found)) {
 		if int64(p.PatientID) == link.PatientID {
 			still = true
 			break
