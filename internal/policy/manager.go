@@ -84,11 +84,15 @@ func (m *Manager) SyncOnce(ctx context.Context) {
 		log.Printf("pilot policy: class=pilot_policy_fetch_failed")
 		return
 	}
-	if !acceptSnapshot(pol, m.baselineNonEmpty()) {
-		log.Printf("pilot policy: class=pilot_policy_rejected")
-		return
+
+	// Explicit revokes apply even when bot_link_allowlist is empty (last dashboard participant removed).
+	unlinked := m.applyRevocations(ctx, pol.RevokedPatients)
+	if unlinked > 0 {
+		log.Printf("pilot policy: revoked unlinked=%d", unlinked)
 	}
 
+	// Empty bot_link_allowlist is a valid snapshot (last dashboard participant removed).
+	// Links are never mass-purged; only revoked_patients (applied above) may unlink.
 	m.mu.Lock()
 	copyPol := pol
 	m.snapshot = &copyPol
@@ -100,37 +104,13 @@ func (m *Manager) SyncOnce(ctx context.Context) {
 	if on != nil {
 		on(linkSet)
 	}
-
-	unlinked := m.applyRevocations(ctx, pol.RevokedPatients)
-	if unlinked > 0 {
-		log.Printf("pilot policy: revoked unlinked=%d", unlinked)
-	}
 }
 
-func (m *Manager) baselineNonEmpty() bool {
+// Ready reports whether a valid policy snapshot has been published at least once.
+func (m *Manager) Ready() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.linkAll {
-		return true
-	}
-	if len(m.envLink) > 0 {
-		return true
-	}
-	if m.snapshot != nil && len(m.snapshot.BotLinkAllowlist) > 0 {
-		return true
-	}
-	return false
-}
-
-// acceptSnapshot reports whether bot_link_allowlist is safe to store as the sole policy source.
-func acceptSnapshot(pol gateway.PilotBotPolicy, baselineNonEmpty bool) bool {
-	if len(pol.BotLinkAllowlist) == 0 {
-		return false
-	}
-	if baselineNonEmpty && len(pol.BotLinkAllowlist) == 0 {
-		return false
-	}
-	return true
+	return m.snapshot != nil
 }
 
 func (m *Manager) effectiveLinkLocked() linkallow.Set {
@@ -154,7 +134,10 @@ func (m *Manager) applyRevocations(ctx context.Context, revoked []gateway.Revoke
 		if rev.PatientID <= 0 || rev.RevokedAt == "" {
 			continue
 		}
-		revokedAt, err := time.Parse(time.RFC3339, rev.RevokedAt)
+		revokedAt, err := time.Parse(time.RFC3339Nano, rev.RevokedAt)
+		if err != nil {
+			revokedAt, err = time.Parse(time.RFC3339, rev.RevokedAt)
+		}
 		if err != nil {
 			// Never log parse err / raw revoked_at (may contain phone/code).
 			log.Printf("pilot policy: class=pilot_policy_parse_failed patient_id=%d", rev.PatientID)
@@ -171,8 +154,13 @@ func (m *Manager) applyRevocations(ctx context.Context, revoked []gateway.Revoke
 }
 
 // AudienceForReminders returns linked ∩ effective link ∩ effective reminder minus notifications_disabled.
+// Before the first valid snapshot, returns nil so notifications cannot bypass notifications_disabled.
 func (m *Manager) AudienceForReminders(linked []int64) []int64 {
 	m.mu.RLock()
+	if m.snapshot == nil {
+		m.mu.RUnlock()
+		return nil
+	}
 	linkSet := m.effectiveLinkLocked()
 	var fromPolicy []int64
 	if m.snapshot != nil {

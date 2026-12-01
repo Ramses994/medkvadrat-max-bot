@@ -335,20 +335,28 @@ func (s *Storage) GetByUserID(userID int64) (*UserLink, error) {
 
 // Link — upsert: при повторной привязке того же user_id перезаписываем.
 func (s *Storage) Link(userID, patientID int64, phone, fullName string) error {
-	return s.link(userID, patientID, phone, fullName, "")
+	return s.linkAt(userID, patientID, phone, fullName, "", time.Now().UTC())
 }
 
 // LinkVerified records a phone confirmed by a MAX contact.
 func (s *Storage) LinkVerified(userID, patientID int64, phone, fullName string, at time.Time) error {
 	if at.IsZero() {
-		at = time.Now()
+		at = time.Now().UTC()
+	} else {
+		at = at.UTC()
 	}
-	return s.link(userID, patientID, phone, fullName, at.UTC().Format(time.RFC3339))
+	return s.linkAt(userID, patientID, phone, fullName, at.Format(time.RFC3339Nano), at)
 }
 
-func (s *Storage) link(userID, patientID int64, phone, fullName, verifiedAt string) error {
-	boundNS := time.Now().UTC().UnixNano()
-	created := time.Unix(0, boundNS).UTC().Format(time.RFC3339Nano)
+func (s *Storage) linkAt(userID, patientID int64, phone, fullName, verifiedAt string, at time.Time) error {
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	boundNS := at.UnixNano()
+	if boundNS <= 0 {
+		boundNS = 1
+	}
+	created := at.Format(time.RFC3339Nano)
 	_, err := s.db.Exec(`
 		INSERT INTO user_links (user_id, patient_id, phone, full_name, created_at, bound_at_ns, verified_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)

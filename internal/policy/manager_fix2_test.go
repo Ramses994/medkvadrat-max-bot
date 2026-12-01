@@ -16,6 +16,88 @@ import (
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/linkallow"
 )
 
+func TestSyncOnce_EmptyAllowlistRevokesLastDashboardOnly(t *testing.T) {
+	st := testStore(t)
+	now := time.Now().UTC()
+	if err := st.LinkVerified(10, 100, "79990000001", "A", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.LinkVerified(20, 200, "79990000002", "B", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	revokedAt := now.Format(time.RFC3339Nano)
+	body := `{"success":true,"data":{"bot_link_allowlist":[],"reminder_allowlist":[],"notifications_disabled":[],"revoked_patients":[{"patient_id":100,"revoked_at":"` + revokedAt + `"}]}}`
+	srv := policyJSON(body)
+	defer srv.Close()
+	mgr := NewManager(gateway.New(srv.URL, "t"), st, nil, nil, false)
+	mgr.SyncOnce(context.Background())
+
+	if link, _ := st.GetByUserID(10); link != nil {
+		t.Fatal("revoked last dashboard participant must unlink")
+	}
+	if link, _ := st.GetByUserID(20); link == nil || link.PatientID != 200 {
+		t.Fatal("other links must remain when allowlist is empty")
+	}
+	if !mgr.Ready() {
+		t.Fatal("empty allowlist is still a valid snapshot")
+	}
+}
+
+func TestSyncOnce_RevokeRFC3339NanoWithinSameSecond(t *testing.T) {
+	st := testStore(t)
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	// Bind at .100ms within the second.
+	if err := st.LinkVerified(10, 100, "79990000001", "A", base.Add(100*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	link, _ := st.GetByUserID(10)
+	if link == nil || link.BoundAtNS == 0 {
+		t.Fatal("expected bound_at_ns")
+	}
+	// Revoke at .50ms — before bind → keep. Then revoke at .200ms — after bind → unlink.
+	early := base.Add(50 * time.Millisecond).Format(time.RFC3339Nano)
+	bodyEarly := `{"success":true,"data":{"bot_link_allowlist":[100],"reminder_allowlist":[100],"notifications_disabled":[],"revoked_patients":[{"patient_id":100,"revoked_at":"` + early + `"}]}}`
+	srv1 := policyJSON(bodyEarly)
+	mgr := NewManager(gateway.New(srv1.URL, "t"), st, nil, nil, false)
+	mgr.SyncOnce(context.Background())
+	srv1.Close()
+	if link, _ := st.GetByUserID(10); link == nil {
+		t.Fatal("early nano revoke must not unlink")
+	}
+
+	late := base.Add(200 * time.Millisecond).Format(time.RFC3339Nano)
+	bodyLate := `{"success":true,"data":{"bot_link_allowlist":[100],"reminder_allowlist":[100],"notifications_disabled":[],"revoked_patients":[{"patient_id":100,"revoked_at":"` + late + `"}]}}`
+	srv2 := policyJSON(bodyLate)
+	defer srv2.Close()
+	mgr = NewManager(gateway.New(srv2.URL, "t"), st, nil, nil, false)
+	mgr.SyncOnce(context.Background())
+	if link, _ := st.GetByUserID(10); link != nil {
+		t.Fatal("later nano revoke within same second must unlink")
+	}
+}
+
+func TestAudienceBlockedUntilFirstSnapshot(t *testing.T) {
+	st := testStore(t)
+	mgr := NewManager(gateway.New("http://127.0.0.1:1", "t"), st, []int64{100}, []int64{100}, false)
+	if mgr.Ready() {
+		t.Fatal("not ready before sync")
+	}
+	if got := mgr.AudienceForBookings([]int64{100}); len(got) != 0 {
+		t.Fatalf("must block audience before snapshot: %v", got)
+	}
+	body := `{"success":true,"data":{"bot_link_allowlist":[100],"reminder_allowlist":[100],"notifications_disabled":[100],"revoked_patients":[]}}`
+	srv := policyJSON(body)
+	defer srv.Close()
+	mgr = NewManager(gateway.New(srv.URL, "t"), st, []int64{100}, []int64{100}, false)
+	mgr.SyncOnce(context.Background())
+	if !mgr.Ready() {
+		t.Fatal("ready after snapshot")
+	}
+	if got := mgr.AudienceForBookings([]int64{100}); len(got) != 0 {
+		t.Fatalf("notifications_disabled must empty audience: %v", got)
+	}
+}
+
 func TestSyncOnce_ShrunkAllowlistDoesNotMassUnlink(t *testing.T) {
 	st := testStore(t)
 	now := time.Now().UTC()
