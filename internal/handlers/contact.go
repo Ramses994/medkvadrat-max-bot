@@ -7,16 +7,26 @@ import (
 	"strings"
 	"time"
 
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/displayname"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
 )
 
 const (
 	contactButton     = maxclient.ContactButtonText
-	contactGreeting   = "Здравствуйте! Я бот сети клиник МедКвадрат.\n\nЧтобы смотреть анализы и получать сообщения, подтвердите свой номер кнопкой ниже."
+	contactGreeting   = "Здравствуйте! Я бот сети клиник МедКвадрат.\n\nЧтобы смотреть анализы и получать сообщения, подтвердите свой номер кнопкой ниже.\n\nПосле привязки доступны команды «Помощь» /help — список возможностей, «Мои анализы», «Сменить номер»."
 	contactTypedPhone = "Чтобы подтвердить номер, нажмите кнопку „Поделиться контактом“ ниже"
 	contactNotOwn     = "Отправьте, пожалуйста, свой контакт кнопкой ниже"
 	contactNotFound   = "По этому номеру не нашли пациента. Обратитесь в регистратуру: +7 (499) 288-88-14"
+	helpText          = "Я бот сети клиник МедКвадрат.\n\n" +
+		"Команды:\n" +
+		"• «Мои анализы» — последние результаты исследований\n" +
+		"• «Сменить номер» / «Отвязать» / /logout — отвязка текущего профиля; затем снова отправьте контакт и при необходимости выберите карточку\n" +
+		"• «Включить уведомления» / «Отключить уведомления» — служебные сообщения о записи для текущей карточки\n" +
+		"• «Отписаться от акций» — отключить рекламные сообщения\n" +
+		"• «Помощь» / /help — эта справка\n\n" +
+		"Напоминания о записи приходят только для привязанного профиля и только если для этой карточки разрешены сообщения. " +
+		"Если к одному номеру относится несколько карточек, выберите свою по ФИО и году рождения."
 )
 
 func (h *Handler) today() time.Time {
@@ -147,31 +157,19 @@ func adult(birth string, today time.Time) bool {
 }
 
 func profileLabel(full, birth string) string {
-	year := ""
-	if len(birth) >= 4 {
-		year = birth[:4]
-	}
-	return initials(full) + ", " + year
+	return displayname.ProfileLabel(full, birth)
 }
 
-func initials(full string) string {
-	parts := strings.Fields(full)
-	if len(parts) == 0 {
-		return ""
-	}
-	n := len(parts)
-	if n > 2 {
-		n = 2
-	}
-	bits := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		r := []rune(parts[i])
-		if len(r) == 0 {
-			continue
+func profileLabels(patients []gateway.Patient) []string {
+	refs := make([]displayname.ProfileRef, len(patients))
+	for i, p := range patients {
+		refs[i] = displayname.ProfileRef{
+			FullName:  p.FullName,
+			BirthDate: p.BirthDate,
+			PatientID: int64(p.PatientID),
 		}
-		bits = append(bits, string(r[0])+".")
 	}
-	return strings.Join(bits, " ")
+	return displayname.ProfileLabels(refs)
 }
 
 func (h *Handler) logLink(userID, patientID int64, outcome string) {

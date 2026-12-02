@@ -71,7 +71,7 @@ func (r *Runner) Tick(ctx context.Context) {
 
 	appointments, err := r.Gateway.DueReminders(ctx, from, to, targetPatients)
 	if err != nil {
-		log.Printf("reminders: gateway.DueReminders: %v", err)
+		log.Printf("reminders: class=gateway_error op=DueReminders")
 		return
 	}
 
@@ -90,7 +90,7 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 
 	apptTime, err := time.ParseInLocation(apptTimeLayout, appt.DateConsultation, loc)
 	if err != nil {
-		log.Printf("reminders: parse date_consultation %q planning_id=%d: %v", appt.DateConsultation, appt.PlanningID, err)
+		log.Printf("reminders: class=date_consultation_parse_failed planning_id=%d", appt.PlanningID)
 		return
 	}
 
@@ -113,7 +113,7 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 		return
 	}
 
-	text := FormatMessage(appt.BranchID, appt.BranchCode, appt.DoctorName, appt.Service, apptTime)
+	text := FormatMessage(appt.PatientName, appt.BranchID, appt.BranchCode, appt.DoctorName, appt.Service, apptTime)
 
 	for _, kind := range kinds {
 		sent, err := r.Storage.WasReminderSent(appt.PlanningID, string(kind))
@@ -137,7 +137,7 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			}
 			live, err := r.Gateway.BookingByPlanningID(ctx, appt.PlanningID)
 			if err != nil {
-				log.Printf("reminders: recheck planning=%d user=%d: %v", appt.PlanningID, u.UserID, err)
+				log.Printf("reminders: class=gateway_error op=BookingByPlanningID planning_id=%d user_id=%d patient_id=%d", appt.PlanningID, u.UserID, appt.PatientID)
 				continue
 			}
 			if live.Cancelled || live.Status != 0 || live.PatientID != appt.PatientID || live.ApptVersion != appt.ApptVersion ||

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/displayname"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/linkallow"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
@@ -135,6 +136,9 @@ func (h *Handler) OnMessageCreated(ctx context.Context, u *maxclient.Update) err
 	}
 
 	lowerText := strings.ToLower(text)
+	if isHelpCommand(lowerText) {
+		return h.max.SendMessage(ctx, chatID, helpText)
+	}
 	if lowerText == "/logout" || lowerText == "сменить номер" || lowerText == "отвязать" {
 		if err := h.storage.DeletePendingChoice(userID); err != nil {
 			log.Printf("pending choice delete user=%d: %v", userID, err)
@@ -197,11 +201,16 @@ func (h *Handler) sendWelcome(ctx context.Context, chatID int64, link *storage.U
 		if !h.effectiveLinkAllow().Allowed(link.PatientID) {
 			return h.sendTestMode(ctx, chatID)
 		}
+		name := displayname.GreetingName(link.FullName)
+		if name == "" {
+			name = "пациент"
+		}
 		return h.max.SendMessage(ctx, chatID, fmt.Sprintf(
 			"Здравствуйте, %s!\n"+
 				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.\n"+
+				"Справка: «Помощь» или /help.\n"+
 				"(Для смены профиля отправьте «Сменить номер»)",
-			link.FullName))
+			name))
 	}
 	return h.askContact(ctx, chatID, contactGreeting)
 }
@@ -223,7 +232,7 @@ func (h *Handler) handleAuthentication(ctx context.Context, chatID, userID int64
 
 	found, err := h.gateway.SearchByPhone(ctx, phone)
 	if err != nil {
-		log.Printf("gateway.SearchByPhone user=%d: %v", userID, err)
+		log.Printf("gateway.SearchByPhone user=%d class=gateway_error", userID)
 		return h.max.SendMessage(ctx, chatID,
 			"Не удалось связаться с системой клиники. Попробуйте через минуту.")
 	}
@@ -262,8 +271,9 @@ func (h *Handler) handleAuthentication(ctx context.Context, chatID, userID int64
 		h.logLink(userID, int64(p.PatientID), "linked")
 		if err := h.max.SendMessage(ctx, chatID, fmt.Sprintf(
 			"Здравствуйте, %s!\n\n"+
-				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.",
-			p.FullName)); err != nil {
+				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.\n"+
+				"Справка: «Помощь» или /help.",
+			greetingOrFallback(p.FullName))); err != nil {
 			return err
 		}
 		return h.maybeConsent(ctx, chatID, userID, int64(p.PatientID))
@@ -285,13 +295,14 @@ func (h *Handler) askWhichAdult(ctx context.Context, chatID, userID int64, phone
 		_ = h.storage.DeletePendingChoice(userID)
 		return fmt.Errorf("storage.Link pending: %w", err)
 	}
+	labels := profileLabels(adults)
 	var b strings.Builder
 	b.WriteString("По этому номеру зарегистрировано несколько пациентов.\n")
 	b.WriteString("Отправьте цифру, чтобы выбрать свой профиль:\n\n")
-	for i, p := range adults {
-		b.WriteString(fmt.Sprintf("%d. %s\n", i+1, profileLabel(p.FullName, p.BirthDate)))
+	for i := range adults {
+		b.WriteString(fmt.Sprintf("%d. %s\n", i+1, labels[i]))
 	}
-	b.WriteString("\n(Если вы хотите подтвердить другой номер, нажмите «Сменить номер»).")
+	b.WriteString("\n(Если вы хотите подтвердить другой номер, отправьте «Сменить номер»).")
 	h.logLink(userID, 0, "several")
 	return h.max.SendMessage(ctx, chatID, b.String())
 }
@@ -345,7 +356,7 @@ func (h *Handler) beginBirthStep(ctx context.Context, chatID, userID int64, phon
 func (h *Handler) reshowPendingAdults(ctx context.Context, chatID, userID int64, phone string) error {
 	found, err := h.gateway.SearchByPhone(ctx, phone)
 	if err != nil {
-		log.Printf("gateway.SearchByPhone user=%d: %v", userID, err)
+		log.Printf("gateway.SearchByPhone user=%d class=gateway_error", userID)
 		return h.max.SendMessage(ctx, chatID, "Ошибка связи с сервером. Попробуйте позже.")
 	}
 	allAdults := filterAdults(h.today(), found)
@@ -360,17 +371,18 @@ func (h *Handler) reshowPendingAdults(ctx context.Context, chatID, userID int64,
 func (h *Handler) askBirthDate(ctx context.Context, chatID, userID int64, phone string, selectedID int64) error {
 	found, err := h.gateway.SearchByPhone(ctx, phone)
 	if err != nil {
-		log.Printf("gateway.SearchByPhone user=%d: %v", userID, err)
+		log.Printf("gateway.SearchByPhone user=%d class=gateway_error", userID)
 		return h.max.SendMessage(ctx, chatID, "Ошибка связи с сервером. Попробуйте позже.")
 	}
-	for _, p := range filterAllowedPatients(h.effectiveLinkAllow(), found) {
-		if int64(p.PatientID) != selectedID || !adult(p.BirthDate, h.today()) {
+	adults := filterAdults(h.today(), filterAllowedPatients(h.effectiveLinkAllow(), found))
+	labels := profileLabels(adults)
+	for i, p := range adults {
+		if int64(p.PatientID) != selectedID {
 			continue
 		}
-		label := profileLabel(p.FullName, p.BirthDate)
 		return h.max.SendMessage(ctx, chatID, fmt.Sprintf(
 			"Введите дату рождения профиля „%s“ в формате ДД.ММ.ГГГГ, например 05.03.1981. Чтобы выбрать другой профиль — „Назад“",
-			label))
+			labels[i]))
 	}
 	// Profile may have disappeared between list and prompt; confirmBirth still validates.
 	return h.max.SendMessage(ctx, chatID,
@@ -384,7 +396,7 @@ func (h *Handler) confirmBirth(ctx context.Context, chatID, userID int64, phone 
 	}
 	found, err := h.gateway.SearchByPhone(ctx, phone)
 	if err != nil {
-		log.Printf("gateway.SearchByPhone user=%d: %v", userID, err)
+		log.Printf("gateway.SearchByPhone user=%d class=gateway_error", userID)
 		return h.max.SendMessage(ctx, chatID, "Ошибка связи с сервером. Попробуйте позже.")
 	}
 	var selected *gateway.Patient
@@ -432,6 +444,7 @@ func (h *Handler) confirmBirth(ctx context.Context, chatID, userID int64, phone 
 	if err := h.max.SendMessage(ctx, chatID, fmt.Sprintf(
 		"Вы успешно авторизовались как %s! ✅\n\n"+
 			"Отправьте «Мои анализы», чтобы посмотреть результаты.\n"+
+			"Справка: «Помощь» или /help.\n"+
 			"(Для выбора другого профиля отправьте «Сменить номер»)",
 		selected.FullName)); err != nil {
 		return err
@@ -467,14 +480,32 @@ func parseBirthDate(text string, loc *time.Location) (time.Time, bool) {
 func (h *Handler) handleAuthenticated(ctx context.Context, chatID int64, link *storage.UserLink, text string) error {
 	lower := strings.ToLower(text)
 	switch {
+	case isHelpCommand(lower):
+		return h.max.SendMessage(ctx, chatID, helpText)
 	case strings.Contains(lower, "анализ"):
 		return h.sendLabPanels(ctx, chatID, link)
 	default:
 		return h.max.SendMessage(ctx, chatID,
-			"Пока я умею только отправлять результаты анализов.\n"+
-				"Напишите «Мои анализы».\n"+
+			"Пока я умею показывать результаты анализов и присылать напоминания о записи.\n"+
+				"Напишите «Мои анализы» или «Помощь».\n"+
 				"(Для отвязки текущего профиля напишите «Сменить номер»).")
 	}
+}
+
+func isHelpCommand(lower string) bool {
+	switch lower {
+	case "/help", "help", "помощь", "справка", "команды":
+		return true
+	default:
+		return false
+	}
+}
+
+func greetingOrFallback(full string) string {
+	if name := displayname.GreetingName(full); name != "" {
+		return name
+	}
+	return "пациент"
 }
 
 func (h *Handler) sendLabPanels(ctx context.Context, chatID int64, link *storage.UserLink) error {
@@ -486,7 +517,7 @@ func (h *Handler) sendLabPanels(ctx context.Context, chatID int64, link *storage
 	}
 	found, err := h.gateway.SearchByPhone(ctx, link.Phone)
 	if err != nil {
-		log.Printf("gateway.SearchByPhone user patient=%d: %v", link.PatientID, err)
+		log.Printf("gateway.SearchByPhone patient_id=%d class=gateway_error", link.PatientID)
 		return h.max.SendMessage(ctx, chatID, "Не удалось загрузить анализы. Попробуйте через минуту.")
 	}
 	still := false
@@ -503,7 +534,7 @@ func (h *Handler) sendLabPanels(ctx context.Context, chatID int64, link *storage
 	}
 	panels, err := h.gateway.GetLabPanels(ctx, int(link.PatientID), labDaysBack)
 	if err != nil {
-		log.Printf("gateway.GetLabPanels(patient=%d): %v", link.PatientID, err)
+		log.Printf("gateway.GetLabPanels patient_id=%d class=gateway_error", link.PatientID)
 		return h.max.SendMessage(ctx, chatID,
 			"Не удалось загрузить анализы. Попробуйте через минуту.")
 	}

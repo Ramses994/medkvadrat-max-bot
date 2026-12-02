@@ -130,13 +130,13 @@ func TestBirthDate_BackWithOnePilotAdultShowsOneRow(t *testing.T) {
 	contact()
 	say("1")
 	list := say("Назад")
-	if !strings.Contains(list, "1. Т. Т., 1985") || strings.Contains(list, "2.") || strings.Contains(list, "недоступен") {
+	if !strings.Contains(list, "1. Тест Тестовый, 1985") || strings.Contains(list, "2.") || strings.Contains(list, "недоступен") {
 		t.Fatalf("list after back: %q", list)
 	}
 	if link, _ := st.GetByUserID(42); link.Verified() {
 		t.Fatal("linked without the birth date")
 	}
-	if prompt := say("1"); !strings.Contains(prompt, "„Т. Т., 1985“") {
+	if prompt := say("1"); !strings.Contains(prompt, "„Тест Тестовый, 1985“") {
 		t.Fatalf("birth prompt after back: %q", prompt)
 	}
 	say("01.01.1985")
@@ -214,7 +214,7 @@ func TestBirthDate_BackAndReselectPreservesFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt := say("1")
-	if !strings.Contains(prompt, "„Т. Т., 1985“") || !strings.Contains(prompt, "„Назад“") {
+	if !strings.Contains(prompt, "„Тест Тестовый, 1985“") || !strings.Contains(prompt, "„Назад“") {
 		t.Fatalf("birth prompt: %q", prompt)
 	}
 	msg := say("02.02.1985")
@@ -222,11 +222,11 @@ func TestBirthDate_BackAndReselectPreservesFailures(t *testing.T) {
 		t.Fatalf("first miss: %q", msg)
 	}
 	list := say("Назад")
-	if !strings.Contains(list, "1. Т. Т., 1985") || !strings.Contains(list, "2. М. Д., 1981") {
+	if !strings.Contains(list, "1. Тест Тестовый, 1985") || !strings.Contains(list, "2. Мартынов Дмитрий, 1981") {
 		t.Fatalf("list after back: %q", list)
 	}
 	prompt = say("2")
-	if !strings.Contains(prompt, "„М. Д., 1981“") {
+	if !strings.Contains(prompt, "„Мартынов Дмитрий, 1981“") {
 		t.Fatalf("reselected prompt: %q", prompt)
 	}
 	msg = say("01.01.1985")

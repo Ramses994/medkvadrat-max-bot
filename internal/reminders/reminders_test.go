@@ -91,9 +91,12 @@ func TestDueKinds(t *testing.T) {
 }
 
 func TestFormatMessage(t *testing.T) {
-	text := FormatMessage(106, "Каширка", "Гусев П.", "", msk(2026, time.June, 24, 10, 30))
+	text := FormatMessage("Иванов Иван Иванович", 106, "Каширка", "Гусев П.", "", msk(2026, time.June, 24, 10, 30))
 	if text == "" {
 		t.Fatal("empty message")
+	}
+	if want := "Здравствуйте, Иван Иванович!"; !strings.Contains(text, want) {
+		t.Fatalf("missing %q in %q", want, text)
 	}
 	if want := "24 июня, 10:30"; !strings.Contains(text, want) {
 		t.Fatalf("missing %q in %q", want, text)
@@ -110,11 +113,24 @@ func TestFormatMessage(t *testing.T) {
 }
 
 func TestFormatMessage_KurkinoAddress(t *testing.T) {
-	text := FormatMessage(3, "Куркино", "Гаевой Э.", "Терапия", msk(2026, time.June, 26, 19, 30))
+	text := FormatMessage("", 3, "Куркино", "Гаевой Э.", "Терапия", msk(2026, time.June, 26, 19, 30))
+	if strings.Contains(text, "Здравствуйте") {
+		t.Fatalf("empty name must skip greeting: %q", text)
+	}
 	if !strings.Contains(text, "📍 Куркино, г. Москва, ул. Ландышевая, 14к1") {
 		t.Fatalf("missing address in %q", text)
 	}
 	if !strings.Contains(text, "🩺 Терапия") || !strings.Contains(text, "👨‍⚕️ Гаевой Э.") {
 		t.Fatalf("missing service/doctor lines in %q", text)
+	}
+}
+
+func TestFormatBookingNotice_Greeting(t *testing.T) {
+	text := FormatBookingNotice("Петров Пётр", 106, "Каширка", "Гусев П.", "Терапия", msk(2026, time.June, 24, 10, 30))
+	if !strings.Contains(text, "Здравствуйте, Пётр!") {
+		t.Fatalf("greeting=%q", text)
+	}
+	if !strings.Contains(text, "Вы записаны на приём") {
+		t.Fatalf("body=%q", text)
 	}
 }
