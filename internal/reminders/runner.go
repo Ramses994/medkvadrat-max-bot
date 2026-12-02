@@ -7,6 +7,7 @@ import (
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
 
@@ -32,6 +33,7 @@ type Runner struct {
 	Allowlist     []int64
 	LinkAllowlist []int64
 	LinkAllowAll  bool
+	Policy        *policy.Manager
 	Now           func() time.Time
 }
 
@@ -53,11 +55,16 @@ func (r *Runner) Tick(ctx context.Context) {
 		log.Printf("reminders: DistinctPatientIDs: %v", err)
 		return
 	}
-	linkAllow := r.LinkAllowlist
-	if r.LinkAllowAll {
-		linkAllow = linked
+	var targetPatients []int64
+	if r.Policy != nil {
+		targetPatients = r.Policy.AudienceForReminders(linked)
+	} else {
+		linkAllow := r.LinkAllowlist
+		if r.LinkAllowAll {
+			linkAllow = linked
+		}
+		targetPatients = ReminderAudience(linked, linkAllow, r.Allowlist)
 	}
-	targetPatients := ReminderAudience(linked, linkAllow, r.Allowlist)
 	if len(targetPatients) == 0 {
 		return
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/linkallow"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/notices"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/reminders"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
@@ -46,19 +47,21 @@ func main() {
 	if linkAllow.Empty() {
 		log.Printf("WARNING: BOT_LINK_ALLOWLIST_PATIENTS is empty — linking disabled for everyone")
 	}
-	if n, err := store.PurgeLinksOutsideAllowlist(linkAllow); err != nil {
-		log.Printf("purge user_links outside allowlist: %v", err)
+	// Only drop invalid pending rows; env-only purge would drop dashboard pilot links before policy sync.
+	if n, err := store.PurgeInvalidLinks(); err != nil {
+		log.Printf("purge invalid user_links: %v", err)
 	} else if n > 0 {
-		log.Printf("purge user_links outside allowlist: removed %d", n)
+		log.Printf("purge invalid user_links: removed %d", n)
 	}
 
 	mc := maxclient.New(cfg.MaxBotToken)
 	gw := gateway.New(cfg.GatewayURL, cfg.GatewayToken)
 
-	// Проверяем, что токен живой и API отвечает
 	ctx, cancel := signal.NotifyContext(context.Background(),
 		syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	policyMgr := policy.NewManager(gw, store, cfg.BotLinkAllowlistPatients, cfg.ReminderAllowlistPatients, cfg.BotLinkAllowAll)
 
 	me, err := mc.GetMe(ctx)
 	if err != nil {
@@ -69,6 +72,11 @@ func main() {
 
 	h := handlers.New(mc, gw, store)
 	h.LinkAllow = linkAllow
+	h.LinkAllowGet = policyMgr.LinkAllowSet
+	policyMgr.OnLinkAllow = func(s linkallow.Set) {
+		// Keep env bootstrap field in sync for tests/tools that still read LinkAllow.
+		h.LinkAllow = s
+	}
 	h.KeyboardDebug = cfg.KeyboardDebug
 	h.ContactDebug = cfg.ContactDebug
 	h.BotToken = cfg.MaxBotToken
@@ -92,6 +100,7 @@ func main() {
 			Allowlist:     cfg.ReminderAllowlistPatients,
 			LinkAllowlist: cfg.BotLinkAllowlistPatients,
 			LinkAllowAll:  cfg.BotLinkAllowAll,
+			Policy:        policyMgr,
 		}
 		go reminders.Start(ctx, cfg.ReminderTick, runner)
 		log.Printf("Планировщик напоминаний запущен (тик %s)", cfg.ReminderTick)
@@ -110,9 +119,14 @@ func main() {
 			LinkAllow:     cfg.BotLinkAllowlistPatients,
 			LinkAllowAll:  cfg.BotLinkAllowAll,
 			ReminderAllow: cfg.ReminderAllowlistPatients,
+			Policy:        policyMgr,
 		})
 		log.Println("Уведомления о новых записях включены (тик 60s)")
 	}
+
+	// Start policy poll only after handlers/runners are wired (OnLinkAllow / LinkAllowGet).
+	go policy.Start(ctx, cfg.PilotPolicyPoll, policyMgr)
+	log.Printf("pilot policy sync started (tick %s)", cfg.PilotPolicyPoll)
 
 	if cfg.BotInternalToken == "" {
 		log.Println("BOT_INTERNAL_TOKEN пуст — внутренний OTP HTTP отключён")

@@ -3,10 +3,13 @@ package notices
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/reminders"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
@@ -309,6 +312,116 @@ func TestOutboxRecheckDrops(t *testing.T) {
 				t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 			}
 		})
+	}
+}
+
+func TestOutboxRecheck_WaitsUntilPolicyReady(t *testing.T) {
+	st, err := storage.New(t.TempDir() + "/b.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.LinkVerified(1, 100, "79990000000", "A", time.Now())
+	now := time.Date(2026, 6, 23, 12, 0, 0, 0, reminders.MoscowLocation())
+	row := consentRow(70, 100)
+	seedPending(t, st, row, now)
+	gw := &fakeGW{live: map[int64]gateway.BookingSnapshot{70: {NewBooking: row}}}
+	send := &fakeSend{}
+	mgr := policy.NewManager(gateway.New("http://127.0.0.1:1", "t"), st, []int64{100}, []int64{100}, false)
+	r := &Runner{
+		Gateway: gw, Storage: st, Sender: send,
+		LinkAllow: []int64{100}, ReminderAllow: []int64{100}, Policy: mgr,
+		Now: func() time.Time { return now },
+	}
+	r.Tick(context.Background())
+	if send.n != 0 {
+		t.Fatalf("must not send before first policy snapshot, sent=%d", send.n)
+	}
+	status, _, attempts, err := st.OutboxLookup(70)
+	if err != nil || status != "pending" || attempts != 0 {
+		t.Fatalf("expected soft pending status=%s attempts=%d err=%v", status, attempts, err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[100],"reminder_allowlist":[100],"notifications_disabled":[100],"revoked_patients":[]}}`))
+	}))
+	defer srv.Close()
+	mgr2 := policy.NewManager(gateway.New(srv.URL, "t"), st, []int64{100}, []int64{100}, false)
+	mgr2.SyncOnce(context.Background())
+	r.Policy = mgr2
+	r.Tick(context.Background())
+	if send.n != 0 {
+		t.Fatalf("disabled after snapshot must not send, sent=%d", send.n)
+	}
+	status, reason, _, err := st.OutboxLookup(70)
+	if err != nil || status != "dropped" || reason != "not_allowed" {
+		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
+	}
+}
+
+func TestOutboxRecheck_PolicyDashboardOnlyAllowed(t *testing.T) {
+	st, err := storage.New(t.TempDir() + "/b.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.LinkVerified(1, 100, "79990000000", "A", time.Now())
+	now := time.Date(2026, 6, 23, 12, 0, 0, 0, reminders.MoscowLocation())
+	row := consentRow(60, 100)
+	seedPending(t, st, row, now)
+	gw := &fakeGW{live: map[int64]gateway.BookingSnapshot{60: {NewBooking: row}}}
+	send := &fakeSend{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[100],"reminder_allowlist":[100],"notifications_disabled":[],"revoked_patients":[]}}`))
+	}))
+	defer srv.Close()
+	mgr := policy.NewManager(gateway.New(srv.URL, "t"), st, nil, nil, false) // env empty — only dashboard policy
+	mgr.SyncOnce(context.Background())
+
+	r := &Runner{
+		Gateway: gw, Storage: st, Sender: send,
+		LinkAllow: nil, ReminderAllow: nil, Policy: mgr,
+		Now: func() time.Time { return now },
+	}
+	r.Tick(context.Background())
+	if send.n != 1 {
+		t.Fatalf("dashboard-only participant must pass outboxRecheck, sent=%d", send.n)
+	}
+}
+
+func TestOutboxRecheck_NotificationsDisabledBlocksPending(t *testing.T) {
+	st, err := storage.New(t.TempDir() + "/b.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.LinkVerified(1, 100, "79990000000", "A", time.Now())
+	now := time.Date(2026, 6, 23, 12, 0, 0, 0, reminders.MoscowLocation())
+	row := consentRow(61, 100)
+	seedPending(t, st, row, now)
+	gw := &fakeGW{live: map[int64]gateway.BookingSnapshot{61: {NewBooking: row}}}
+	send := &fakeSend{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[100],"reminder_allowlist":[100],"notifications_disabled":[100],"revoked_patients":[]}}`))
+	}))
+	defer srv.Close()
+	mgr := policy.NewManager(gateway.New(srv.URL, "t"), st, []int64{100}, []int64{100}, false)
+	mgr.SyncOnce(context.Background())
+
+	r := &Runner{
+		Gateway: gw, Storage: st, Sender: send,
+		LinkAllow: []int64{100}, ReminderAllow: []int64{100}, Policy: mgr,
+		Now: func() time.Time { return now },
+	}
+	r.Tick(context.Background())
+	if send.n != 0 {
+		t.Fatalf("disabled patient must not receive pending notice, sent=%d", send.n)
+	}
+	status, reason, _, err := st.OutboxLookup(61)
+	if err != nil || status != "dropped" || reason != "not_allowed" {
+		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 	}
 }
 

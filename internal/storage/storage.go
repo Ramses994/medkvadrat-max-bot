@@ -19,6 +19,7 @@ type UserLink struct {
 	Phone      string // нормализованный, например "79991234567"
 	FullName   string // кэшируем, чтобы приветствовать по имени без лишнего хождения в gateway
 	CreatedAt  time.Time
+	BoundAtNS  int64  // monotonic bind generation (Unix nano); bumped on every confirm/rebind
 	VerifiedAt string // set only after a MAX contact confirms the phone; empty means unverified
 }
 
@@ -127,6 +128,10 @@ func New(path string) (*Storage, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := backfillBoundAtNS(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_user_links_phone_verified ON user_links(phone, verified_at)`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("индекс user_links phone: %w", err)
@@ -149,6 +154,7 @@ var columnMigrations = []columnMigration{
 	{"notice_outbox", "drop_reason", "TEXT NOT NULL DEFAULT ''"},
 	{"notice_outbox", "created_at", "DATETIME NOT NULL DEFAULT ''"},
 	{"user_links", "verified_at", "TEXT"},
+	{"user_links", "bound_at_ns", "INTEGER NOT NULL DEFAULT 0"},
 	{"pending_choices", "step", "TEXT NOT NULL DEFAULT 'choose'"},
 	{"pending_choices", "selected_id", "INTEGER NOT NULL DEFAULT 0"},
 	{"consent_prompts", "revision", "INTEGER"},
@@ -160,7 +166,7 @@ var requiredColumns = []struct {
 	table   string
 	columns []string
 }{
-	{"user_links", []string{"user_id", "patient_id", "phone", "verified_at"}},
+	{"user_links", []string{"user_id", "patient_id", "phone", "verified_at", "bound_at_ns"}},
 	{"pending_choices", []string{"user_id", "phone", "patient_ids", "created_at", "step", "selected_id"}},
 	{"birth_checks", []string{"user_id", "failures", "blocked_until", "first_failure_at"}},
 	{"consent_prompts", []string{"nonce", "user_id", "patient_id", "kind", "text_version", "created_at", "used_at", "revision"}},
@@ -177,6 +183,40 @@ func migrate(db *sql.DB) error {
 		}
 		if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, m.table, m.column, m.ddl)); err != nil {
 			return fmt.Errorf("миграция %s.%s: %w", m.table, m.column, err)
+		}
+	}
+	return nil
+}
+
+func backfillBoundAtNS(db *sql.DB) error {
+	rows, err := db.Query(`SELECT user_id, created_at FROM user_links WHERE bound_at_ns = 0 OR bound_at_ns IS NULL`)
+	if err != nil {
+		return fmt.Errorf("backfill bound_at_ns: %w", err)
+	}
+	defer rows.Close()
+	type row struct {
+		userID int64
+		ns     int64
+	}
+	var pending []row
+	for rows.Next() {
+		var userID int64
+		var created time.Time
+		if err := rows.Scan(&userID, &created); err != nil {
+			return fmt.Errorf("backfill bound_at_ns scan: %w", err)
+		}
+		ns := created.UTC().UnixNano()
+		if ns <= 0 {
+			ns = 1
+		}
+		pending = append(pending, row{userID: userID, ns: ns})
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, p := range pending {
+		if _, err := db.Exec(`UPDATE user_links SET bound_at_ns = ? WHERE user_id = ? AND (bound_at_ns = 0 OR bound_at_ns IS NULL)`, p.ns, p.userID); err != nil {
+			return fmt.Errorf("backfill bound_at_ns update: %w", err)
 		}
 	}
 	return nil
@@ -249,7 +289,7 @@ func (s *Storage) VerifiedByPhone(phone string, allowedPatientIDs []int64) (*Use
 		args = append(args, id)
 	}
 	q := `
-		SELECT user_id, patient_id, phone, full_name, created_at, verified_at
+		SELECT user_id, patient_id, phone, full_name, created_at, bound_at_ns, verified_at
 		FROM user_links
 		WHERE phone = ? AND patient_id > 0 AND verified_at IS NOT NULL AND verified_at != ''
 		  AND patient_id IN (` + strings.Join(placeholders, ",") + `)
@@ -259,7 +299,7 @@ func (s *Storage) VerifiedByPhone(phone string, allowedPatientIDs []int64) (*Use
 
 	var u UserLink
 	var verified sql.NullString
-	err := row.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &verified)
+	err := row.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -275,12 +315,12 @@ func (s *Storage) VerifiedByPhone(phone string, allowedPatientIDs []int64) (*Use
 // GetByUserID — вернёт nil, nil если связки нет (важно: не ошибка).
 func (s *Storage) GetByUserID(userID int64) (*UserLink, error) {
 	row := s.db.QueryRow(`
-		SELECT user_id, patient_id, phone, full_name, created_at, verified_at
+		SELECT user_id, patient_id, phone, full_name, created_at, bound_at_ns, verified_at
 		FROM user_links WHERE user_id = ?`, userID)
 
 	var u UserLink
 	var verified sql.NullString
-	err := row.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &verified)
+	err := row.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified)
 	if err == nil && verified.Valid {
 		u.VerifiedAt = verified.String
 	}
@@ -295,27 +335,39 @@ func (s *Storage) GetByUserID(userID int64) (*UserLink, error) {
 
 // Link — upsert: при повторной привязке того же user_id перезаписываем.
 func (s *Storage) Link(userID, patientID int64, phone, fullName string) error {
-	return s.link(userID, patientID, phone, fullName, "")
+	return s.linkAt(userID, patientID, phone, fullName, "", time.Now().UTC())
 }
 
 // LinkVerified records a phone confirmed by a MAX contact.
 func (s *Storage) LinkVerified(userID, patientID int64, phone, fullName string, at time.Time) error {
 	if at.IsZero() {
-		at = time.Now()
+		at = time.Now().UTC()
+	} else {
+		at = at.UTC()
 	}
-	return s.link(userID, patientID, phone, fullName, at.UTC().Format(time.RFC3339))
+	return s.linkAt(userID, patientID, phone, fullName, at.Format(time.RFC3339Nano), at)
 }
 
-func (s *Storage) link(userID, patientID int64, phone, fullName, verifiedAt string) error {
+func (s *Storage) linkAt(userID, patientID int64, phone, fullName, verifiedAt string, at time.Time) error {
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	boundNS := at.UnixNano()
+	if boundNS <= 0 {
+		boundNS = 1
+	}
+	created := at.Format(time.RFC3339Nano)
 	_, err := s.db.Exec(`
-		INSERT INTO user_links (user_id, patient_id, phone, full_name, verified_at)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO user_links (user_id, patient_id, phone, full_name, created_at, bound_at_ns, verified_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id) DO UPDATE SET
 			patient_id = excluded.patient_id,
 			phone = excluded.phone,
 			full_name = excluded.full_name,
+			created_at = excluded.created_at,
+			bound_at_ns = excluded.bound_at_ns,
 			verified_at = excluded.verified_at`,
-		userID, patientID, phone, fullName, nullIfEmpty(verifiedAt))
+		userID, patientID, phone, fullName, created, boundNS, nullIfEmpty(verifiedAt))
 	return err
 }
 
@@ -332,6 +384,24 @@ func (s *Storage) Unlink(userID int64) error {
 	return err
 }
 
+// UnlinkRevokedBefore atomically deletes links for patient_id bound strictly before revokedAt.
+// A newer rebind (higher bound_at_ns) is preserved.
+func (s *Storage) UnlinkRevokedBefore(patientID int64, revokedAt time.Time) (int64, error) {
+	if patientID <= 0 || revokedAt.IsZero() {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`
+		DELETE FROM user_links
+		WHERE patient_id = ?
+		  AND bound_at_ns > 0
+		  AND bound_at_ns < ?`, patientID, revokedAt.UTC().UnixNano())
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // IsLinked reports whether this MAX user is currently bound to this patient.
 func (s *Storage) IsLinked(userID, patientID int64) (bool, error) {
 	if userID <= 0 || patientID <= 0 {
@@ -345,13 +415,41 @@ func (s *Storage) IsLinked(userID, patientID int64) (bool, error) {
 	return n > 0, nil
 }
 
+// AllLinksByPatientID returns every user_links row for a patient (verified or pending).
+func (s *Storage) AllLinksByPatientID(patientID int64) ([]UserLink, error) {
+	if patientID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT user_id, patient_id, phone, full_name, created_at, bound_at_ns, verified_at
+		FROM user_links WHERE patient_id = ?`, patientID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []UserLink
+	for rows.Next() {
+		var u UserLink
+		var verified sql.NullString
+		if err := rows.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified); err != nil {
+			return nil, err
+		}
+		if verified.Valid {
+			u.VerifiedAt = verified.String
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 // UsersByPatientID returns all MAX users linked to a Medialog patient (family accounts).
 func (s *Storage) UsersByPatientID(patientID int64) ([]UserLink, error) {
 	if patientID <= 0 {
 		return nil, nil
 	}
 	rows, err := s.db.Query(`
-		SELECT user_id, patient_id, phone, full_name, created_at, verified_at
+		SELECT user_id, patient_id, phone, full_name, created_at, bound_at_ns, verified_at
 		FROM user_links WHERE patient_id = ? AND verified_at IS NOT NULL AND verified_at != ''`, patientID)
 	if err != nil {
 		return nil, err
@@ -362,7 +460,7 @@ func (s *Storage) UsersByPatientID(patientID int64) ([]UserLink, error) {
 	for rows.Next() {
 		var u UserLink
 		var verified sql.NullString
-		if err := rows.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &verified); err != nil {
+		if err := rows.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified); err != nil {
 			return nil, err
 		}
 		if verified.Valid {

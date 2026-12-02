@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/reminders"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
@@ -37,6 +38,7 @@ type Runner struct {
 	LinkAllow     []int64
 	LinkAllowAll  bool
 	ReminderAllow []int64
+	Policy        *policy.Manager
 	Now           func() time.Time
 	Linked        func(userID, patientID int64) (bool, error)
 }
@@ -63,7 +65,12 @@ func (r *Runner) Tick(ctx context.Context) {
 		r.flushOutbox(ctx, now)
 		return
 	}
-	targets := reminders.BookingAudience(linked, r.linkAllow(linked), r.ReminderAllow)
+	var targets []int64
+	if r.Policy != nil {
+		targets = r.Policy.AudienceForBookings(linked)
+	} else {
+		targets = reminders.BookingAudience(linked, r.linkAllow(linked), r.ReminderAllow)
+	}
 	if len(targets) == 0 {
 		r.flushOutbox(ctx, now)
 		return
@@ -165,6 +172,11 @@ func (r *Runner) sendOutbox(ctx context.Context, it *storage.OutboxItem, now tim
 		_ = r.Storage.MarkOutboxDropped(it.PlanningID, "too_late")
 		return
 	}
+	if r.Policy != nil && !r.Policy.Ready() {
+		// Soft-defer without burning attempt budget until the first valid policy snapshot.
+		_ = r.Storage.MarkOutboxRetry(it.PlanningID, it.Attempts, now)
+		return
+	}
 	reason, retry := r.outboxRecheck(ctx, it, now, loc)
 	if retry {
 		r.failAttempt(it, now)
@@ -215,7 +227,11 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 	if !ok {
 		return "unlinked", false
 	}
-	if len(reminders.BookingAudience([]int64{it.PatientID}, r.linkAllow([]int64{it.PatientID}), r.ReminderAllow)) == 0 {
+	if r.Policy != nil {
+		if len(r.Policy.AudienceForBookings([]int64{it.PatientID})) == 0 {
+			return "not_allowed", false
+		}
+	} else if len(reminders.BookingAudience([]int64{it.PatientID}, r.linkAllow([]int64{it.PatientID}), r.ReminderAllow)) == 0 {
 		return "not_allowed", false
 	}
 	live, err := r.Gateway.BookingByPlanningID(ctx, it.PlanningID)
