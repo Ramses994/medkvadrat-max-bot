@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -28,6 +29,49 @@ func TestGetPilotBotPolicy_OK(t *testing.T) {
 	}
 	if len(pol.RevokedPatients) != 1 || pol.RevokedPatients[0].PatientID != 400 {
 		t.Fatalf("revoked=%v", pol.RevokedPatients)
+	}
+}
+
+func TestGetPilotBotPolicy_ExplicitEmptyListsOK(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[],"reminder_allowlist":[],"notifications_disabled":[],"revoked_patients":[]}}`))
+	}))
+	defer srv.Close()
+	pol, err := New(srv.URL, "t").GetPilotBotPolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pol.BotLinkAllowlist == nil || pol.ReminderAllowlist == nil || pol.NotificationsDisabled == nil || pol.RevokedPatients == nil {
+		t.Fatalf("explicit empty lists must decode: %+v", pol)
+	}
+	if len(pol.BotLinkAllowlist) != 0 || len(pol.RevokedPatients) != 0 {
+		t.Fatalf("want empty lists, got %+v", pol)
+	}
+}
+
+func TestGetPilotBotPolicy_NullOrEmptyDataRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		code string
+	}{
+		{"null", `{"success":true,"data":null}`, "pilot_policy_empty"},
+		{"empty_object", `{"success":true,"data":{}}`, "pilot_policy_empty"},
+		{"missing_data", `{"success":true}`, "pilot_policy_empty"},
+		{"incomplete", `{"success":true,"data":{"bot_link_allowlist":[]}}`, "pilot_policy_incomplete"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			_, err := New(srv.URL, "t").GetPilotBotPolicy(context.Background())
+			var ge *Error
+			if !errors.As(err, &ge) || ge.Code != tc.code {
+				t.Fatalf("err=%v want code=%s", err, tc.code)
+			}
+		})
 	}
 }
 

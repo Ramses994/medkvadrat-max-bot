@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -21,8 +22,16 @@ type PilotBotPolicy struct {
 	RevokedPatients       []RevokedPatient `json:"revoked_patients"`
 }
 
+var pilotBotPolicyRequiredKeys = []string{
+	"bot_link_allowlist",
+	"reminder_allowlist",
+	"notifications_disabled",
+	"revoked_patients",
+}
+
 // GetPilotBotPolicy loads dynamic pilot allowlists and explicit revokes from api-gateway.
-// Requires HTTP 200 and positive patient_id values; otherwise returns an error without applying.
+// Requires HTTP 200, a complete data object with all policy fields, and positive patient_id values.
+// data null / {} / incomplete objects are rejected so callers keep the previous snapshot.
 func (c *Client) GetPilotBotPolicy(ctx context.Context) (PilotBotPolicy, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/internal/pilot/bot-policy", nil)
 	if err != nil {
@@ -52,16 +61,36 @@ func (c *Client) GetPilotBotPolicy(ctx context.Context) (PilotBotPolicy, error) 
 		}
 		return PilotBotPolicy{}, &Error{Op: "get", Code: code}
 	}
-	if len(api.Data) == 0 {
-		return PilotBotPolicy{}, &Error{Op: "get", Code: "pilot_policy_empty"}
-	}
-
-	var pol PilotBotPolicy
-	if err := json.Unmarshal(api.Data, &pol); err != nil {
-		return PilotBotPolicy{}, &Error{Op: "get", Code: "pilot_policy_json"}
+	pol, err := decodePilotBotPolicyData(api.Data)
+	if err != nil {
+		return PilotBotPolicy{}, err
 	}
 	if err := validatePilotBotPolicy(pol); err != nil {
 		return PilotBotPolicy{}, err
+	}
+	return pol, nil
+}
+
+func decodePilotBotPolicyData(raw json.RawMessage) (PilotBotPolicy, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return PilotBotPolicy{}, &Error{Op: "get", Code: "pilot_policy_empty"}
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return PilotBotPolicy{}, &Error{Op: "get", Code: "pilot_policy_json"}
+	}
+	if len(keys) == 0 {
+		return PilotBotPolicy{}, &Error{Op: "get", Code: "pilot_policy_empty"}
+	}
+	for _, k := range pilotBotPolicyRequiredKeys {
+		if _, ok := keys[k]; !ok {
+			return PilotBotPolicy{}, &Error{Op: "get", Code: "pilot_policy_incomplete"}
+		}
+	}
+	var pol PilotBotPolicy
+	if err := json.Unmarshal(raw, &pol); err != nil {
+		return PilotBotPolicy{}, &Error{Op: "get", Code: "pilot_policy_json"}
 	}
 	return pol, nil
 }

@@ -223,6 +223,103 @@ func TestLinkAllowGetRaceWithPolicyPublish(t *testing.T) {
 	wg.Wait()
 }
 
+func TestSyncOnce_NullOrEmptyDataKeepsNotReady(t *testing.T) {
+	st := testStore(t)
+	for _, body := range []string{
+		`{"success":true,"data":null}`,
+		`{"success":true,"data":{}}`,
+	} {
+		body := body
+		t.Run(body, func(t *testing.T) {
+			srv := policyJSON(body)
+			defer srv.Close()
+			mgr := NewManager(gateway.New(srv.URL, "t"), st, []int64{100}, []int64{100}, false)
+			mgr.SyncOnce(context.Background())
+			if mgr.Ready() {
+				t.Fatal("invalid data must not mark Ready")
+			}
+			if got := mgr.AudienceForBookings([]int64{100}); len(got) != 0 {
+				t.Fatalf("sends must stay blocked before valid snapshot: %v", got)
+			}
+			if got := mgr.NotificationsDisabledIDs(); got != nil {
+				t.Fatalf("no notifications_disabled without snapshot: %v", got)
+			}
+		})
+	}
+}
+
+func TestSyncOnce_NullOrEmptyDataPreservesPreviousSnapshot(t *testing.T) {
+	st := testStore(t)
+	var body atomicBody
+	body.set(`{"success":true,"data":{"bot_link_allowlist":[100],"reminder_allowlist":[100],"notifications_disabled":[100],"revoked_patients":[]}}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body.get()))
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(gateway.New(srv.URL, "t"), st, []int64{100}, []int64{100}, false)
+	mgr.SyncOnce(context.Background())
+	if !mgr.Ready() {
+		t.Fatal("expected Ready after valid snapshot")
+	}
+	disabled := mgr.NotificationsDisabledIDs()
+	if len(disabled) != 1 || disabled[0] != 100 {
+		t.Fatalf("notifications_disabled=%v", disabled)
+	}
+	if got := mgr.AudienceForBookings([]int64{100}); len(got) != 0 {
+		t.Fatalf("disabled patient must stay out of audience: %v", got)
+	}
+
+	for _, bad := range []string{
+		`{"success":true,"data":null}`,
+		`{"success":true,"data":{}}`,
+	} {
+		body.set(bad)
+		mgr.SyncOnce(context.Background())
+		if !mgr.Ready() {
+			t.Fatalf("Ready must stay true after invalid data %s", bad)
+		}
+		got := mgr.NotificationsDisabledIDs()
+		if len(got) != 1 || got[0] != 100 {
+			t.Fatalf("after %s notifications_disabled=%v want [100]", bad, got)
+		}
+		if aud := mgr.AudienceForBookings([]int64{100}); len(aud) != 0 {
+			t.Fatalf("after %s audience must remain filtered: %v", bad, aud)
+		}
+	}
+}
+
+func TestSyncOnce_ExplicitEmptyListsAccepted(t *testing.T) {
+	st := testStore(t)
+	srv := policyJSON(`{"success":true,"data":{"bot_link_allowlist":[],"reminder_allowlist":[],"notifications_disabled":[],"revoked_patients":[]}}`)
+	defer srv.Close()
+	mgr := NewManager(gateway.New(srv.URL, "t"), st, nil, nil, false)
+	mgr.SyncOnce(context.Background())
+	if !mgr.Ready() {
+		t.Fatal("explicit empty lists are a valid snapshot")
+	}
+	if got := mgr.NotificationsDisabledIDs(); len(got) != 0 {
+		t.Fatalf("notifications_disabled=%v", got)
+	}
+}
+
+type atomicBody struct {
+	mu sync.Mutex
+	s  string
+}
+
+func (b *atomicBody) set(s string) {
+	b.mu.Lock()
+	b.s = s
+	b.mu.Unlock()
+}
+
+func (b *atomicBody) get() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.s
+}
+
 func TestGetPilotBotPolicy_Non200Rejected(t *testing.T) {
 	for _, code := range []int{http.StatusCreated, http.StatusAccepted, http.StatusNoContent, http.StatusBadRequest} {
 		code := code
