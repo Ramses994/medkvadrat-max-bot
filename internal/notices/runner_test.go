@@ -307,7 +307,7 @@ func TestOutboxRecheckDrops(t *testing.T) {
 			if send.n != 0 {
 				t.Fatalf("sent=%d", send.n)
 			}
-			status, reason, _, err := st.OutboxLookup(40)
+			status, reason, _, err := st.OutboxLookup(40, 1)
 			if err != nil || status != "dropped" || reason != tc.reason {
 				t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 			}
@@ -337,7 +337,7 @@ func TestOutboxRecheck_WaitsUntilPolicyReady(t *testing.T) {
 	if send.n != 0 {
 		t.Fatalf("must not send before first policy snapshot, sent=%d", send.n)
 	}
-	status, _, attempts, err := st.OutboxLookup(70)
+	status, _, attempts, err := st.OutboxLookup(70, 1)
 	if err != nil || status != "pending" || attempts != 0 {
 		t.Fatalf("expected soft pending status=%s attempts=%d err=%v", status, attempts, err)
 	}
@@ -353,7 +353,7 @@ func TestOutboxRecheck_WaitsUntilPolicyReady(t *testing.T) {
 	if send.n != 0 {
 		t.Fatalf("disabled after snapshot must not send, sent=%d", send.n)
 	}
-	status, reason, _, err := st.OutboxLookup(70)
+	status, reason, _, err := st.OutboxLookup(70, 1)
 	if err != nil || status != "dropped" || reason != "not_allowed" {
 		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 	}
@@ -419,7 +419,7 @@ func TestOutboxRecheck_NotificationsDisabledBlocksPending(t *testing.T) {
 	if send.n != 0 {
 		t.Fatalf("disabled patient must not receive pending notice, sent=%d", send.n)
 	}
-	status, reason, _, err := st.OutboxLookup(61)
+	status, reason, _, err := st.OutboxLookup(61, 1)
 	if err != nil || status != "dropped" || reason != "not_allowed" {
 		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 	}
@@ -443,7 +443,7 @@ func TestOutboxTooLateDropped(t *testing.T) {
 	if send.n != 0 {
 		t.Fatal("must drop too_late")
 	}
-	status, reason, _, _ := st.OutboxLookup(50)
+	status, reason, _, _ := st.OutboxLookup(50, 1)
 	if status != "dropped" || reason != "too_late" {
 		t.Fatalf("%s %s", status, reason)
 	}
@@ -466,7 +466,7 @@ func TestOutboxEightFailuresDropped(t *testing.T) {
 		r.Now = func() time.Time { return now.Add(time.Duration(i) * time.Hour) }
 		r.Tick(context.Background())
 	}
-	status, reason, attempts, err := st.OutboxLookup(60)
+	status, reason, attempts, err := st.OutboxLookup(60, 1)
 	if err != nil || status != "dropped" || attempts != 8 || reason != "attempts" {
 		t.Fatalf("status=%s attempts=%d reason=%s err=%v", status, attempts, reason, err)
 	}
@@ -477,3 +477,4 @@ func TestOutboxEightFailuresDropped(t *testing.T) {
 		t.Fatal("no successful sends")
 	}
 }
+

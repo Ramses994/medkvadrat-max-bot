@@ -10,6 +10,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/reminders"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/servicefilter"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
 
@@ -39,6 +40,7 @@ type Runner struct {
 	LinkAllowAll  bool
 	ReminderAllow []int64
 	Policy        *policy.Manager
+	ServiceFilter *servicefilter.Filter // nil → built-in defaults
 	Now           func() time.Time
 	Linked        func(userID, patientID int64) (bool, error)
 }
@@ -57,11 +59,18 @@ func (r *Runner) linkAllow(linked []int64) []int64 {
 	return r.LinkAllow
 }
 
+func (r *Runner) serviceFilter() servicefilter.Filter {
+	if r.ServiceFilter == nil {
+		return servicefilter.Default()
+	}
+	return *r.ServiceFilter
+}
+
 func (r *Runner) Tick(ctx context.Context) {
 	now := r.now()
 	linked, err := r.Storage.DistinctPatientIDs()
 	if err != nil {
-		log.Printf("booking notice: DistinctPatientIDs: %v", err)
+		log.Printf("booking notice: class=storage_error op=DistinctPatientIDs")
 		r.flushOutbox(ctx, now)
 		return
 	}
@@ -83,19 +92,20 @@ func (r *Runner) Tick(ctx context.Context) {
 
 	raw, err := r.Storage.GetKV(storage.BookingNoticeCursorKey)
 	if err != nil {
-		log.Printf("booking notice: read cursor: %v", err)
+		log.Printf("booking notice: class=storage_error op=GetKV")
 		r.flushOutbox(ctx, now)
 		return
 	}
 	if raw == "" {
 		cur, _ := storage.EncodeCursor(now.Format("2006-01-02 15:04:05.000"), 0)
 		if err := r.Storage.SetKV(storage.BookingNoticeCursorKey, cur); err != nil {
-			log.Printf("booking notice: init cursor: %v", err)
+			log.Printf("booking notice: class=storage_error op=SetKV")
 		}
 		r.flushOutbox(ctx, now)
 		return
 	}
 
+	sf := r.serviceFilter()
 	cursor := parseCursor(raw)
 	for {
 		page, err := r.Gateway.NewBookings(ctx, targets, cursor, pageLimit)
@@ -106,24 +116,30 @@ func (r *Runner) Tick(ctx context.Context) {
 		}
 		var items []storage.OutboxItem
 		for _, row := range page.Items {
+			if sf.ExcludedID(row.Service, row.ServiceID) {
+				log.Printf("booking notice skipped planning=%d patient=%d reason=excluded_service", row.PlanningID, row.PatientID)
+				continue
+			}
 			users, err := r.Storage.UsersByPatientID(row.PatientID)
 			if err != nil || len(users) == 0 {
 				continue
 			}
-			items = append(items, storage.OutboxItem{
-				PlanningID:       row.PlanningID,
-				PatientID:        row.PatientID,
-				UserID:           users[0].UserID,
-				BranchID:         row.BranchID,
-				BranchCode:       row.BranchCode,
-				DoctorName:       row.DoctorName,
-				Service:          row.Service,
-				DateConsultation: row.DateConsultation,
-				MessengerNotify:  row.MessengerNotify,
-				NoSMSNotify:      row.NoSMSNotify,
-				IsWaitlist:       row.IsWaitlist,
-				ApptVersion:      row.ApptVersion,
-			})
+			for _, u := range users {
+				items = append(items, storage.OutboxItem{
+					PlanningID:       row.PlanningID,
+					PatientID:        row.PatientID,
+					UserID:           u.UserID,
+					BranchID:         row.BranchID,
+					BranchCode:       row.BranchCode,
+					DoctorName:       row.DoctorName,
+					Service:          row.Service,
+					DateConsultation: row.DateConsultation,
+					MessengerNotify:  row.MessengerNotify,
+					NoSMSNotify:      row.NoSMSNotify,
+					IsWaitlist:       row.IsWaitlist,
+					ApptVersion:      row.ApptVersion,
+				})
+			}
 		}
 		next := raw
 		if page.NextCursor != nil {
@@ -131,7 +147,7 @@ func (r *Runner) Tick(ctx context.Context) {
 			cursor = page.NextCursor
 		}
 		if err := r.Storage.EnqueueNoticesAndCursor(items, next, now); err != nil {
-			log.Printf("booking notice: outbox: %v", err)
+			log.Printf("booking notice: class=storage_error op=EnqueueNotices")
 			r.flushOutbox(ctx, now)
 			return
 		}
@@ -147,7 +163,7 @@ func (r *Runner) Tick(ctx context.Context) {
 func (r *Runner) flushOutbox(ctx context.Context, now time.Time) {
 	items, err := r.Storage.DueOutbox(now, 100)
 	if err != nil {
-		log.Printf("booking notice: due outbox: %v", err)
+		log.Printf("booking notice: class=storage_error op=DueOutbox")
 		return
 	}
 	loc := reminders.MoscowLocation()
@@ -158,23 +174,23 @@ func (r *Runner) flushOutbox(ctx context.Context, now time.Time) {
 
 func (r *Runner) sendOutbox(ctx context.Context, it *storage.OutboxItem, now time.Time, loc *time.Location) {
 	if it.Attempts >= maxAttempts {
-		log.Printf("booking notice dropped planning=%d reason=attempts", it.PlanningID)
-		_ = r.Storage.MarkOutboxDroppedAttempts(it.PlanningID, it.Attempts, "attempts")
+		log.Printf("booking notice dropped planning=%d user_id=%d reason=attempts", it.PlanningID, it.UserID)
+		_ = r.Storage.MarkOutboxDroppedAttempts(it.PlanningID, it.UserID, it.Attempts, "attempts")
 		return
 	}
 	if !it.CreatedAt.IsZero() && now.UTC().Sub(it.CreatedAt) >= 24*time.Hour {
-		log.Printf("booking notice dropped planning=%d reason=expired", it.PlanningID)
-		_ = r.Storage.MarkOutboxDropped(it.PlanningID, "expired")
+		log.Printf("booking notice dropped planning=%d user_id=%d reason=expired", it.PlanningID, it.UserID)
+		_ = r.Storage.MarkOutboxDropped(it.PlanningID, it.UserID, "expired")
 		return
 	}
 	if appt, err := time.ParseInLocation(apptLayout, it.DateConsultation, loc); err == nil && appt.Sub(now) < minLead {
-		log.Printf("booking notice dropped planning=%d reason=too_late", it.PlanningID)
-		_ = r.Storage.MarkOutboxDropped(it.PlanningID, "too_late")
+		log.Printf("booking notice dropped planning=%d user_id=%d reason=too_late", it.PlanningID, it.UserID)
+		_ = r.Storage.MarkOutboxDropped(it.PlanningID, it.UserID, "too_late")
 		return
 	}
 	if r.Policy != nil && !r.Policy.Ready() {
 		// Soft-defer without burning attempt budget until the first valid policy snapshot.
-		_ = r.Storage.MarkOutboxRetry(it.PlanningID, it.Attempts, now)
+		_ = r.Storage.MarkOutboxRetry(it.PlanningID, it.UserID, it.Attempts, now)
 		return
 	}
 	reason, retry, patientName := r.outboxRecheck(ctx, it, now, loc)
@@ -183,32 +199,32 @@ func (r *Runner) sendOutbox(ctx context.Context, it *storage.OutboxItem, now tim
 		return
 	}
 	if reason != "" {
-		log.Printf("booking notice dropped planning=%d reason=%s", it.PlanningID, reason)
-		_ = r.Storage.MarkOutboxDropped(it.PlanningID, reason)
+		log.Printf("booking notice dropped planning=%d user_id=%d patient_id=%d reason=%s", it.PlanningID, it.UserID, it.PatientID, reason)
+		_ = r.Storage.MarkOutboxDropped(it.PlanningID, it.UserID, reason)
 		return
 	}
 	appt, _ := time.ParseInLocation(apptLayout, it.DateConsultation, loc)
 	text := reminders.FormatBookingNotice(patientName, it.BranchID, it.BranchCode, it.DoctorName, it.Service, appt)
 	if err := r.Sender.SendText(ctx, it.UserID, text); err != nil {
-		log.Printf("booking notice: send planning=%d patient=%d: %v", it.PlanningID, it.PatientID, err)
+		log.Printf("booking notice: class=send_failed planning_id=%d patient_id=%d user_id=%d", it.PlanningID, it.PatientID, it.UserID)
 		r.failAttempt(it, now)
 		return
 	}
-	if err := r.Storage.MarkOutboxSent(it.PlanningID); err != nil {
-		log.Printf("booking notice: mark planning=%d: %v", it.PlanningID, err)
+	if err := r.Storage.MarkOutboxSent(it.PlanningID, it.UserID); err != nil {
+		log.Printf("booking notice: class=storage_error op=MarkOutboxSent planning_id=%d user_id=%d", it.PlanningID, it.UserID)
 		return
 	}
-	log.Printf("booking notice sent planning=%d patient=%d", it.PlanningID, it.PatientID)
+	log.Printf("booking notice sent planning=%d patient=%d user_id=%d", it.PlanningID, it.PatientID, it.UserID)
 }
 
 func (r *Runner) failAttempt(it *storage.OutboxItem, now time.Time) {
 	n := it.Attempts + 1
 	if n >= maxAttempts {
-		log.Printf("booking notice dropped planning=%d reason=attempts", it.PlanningID)
-		_ = r.Storage.MarkOutboxDroppedAttempts(it.PlanningID, n, "attempts")
+		log.Printf("booking notice dropped planning=%d user_id=%d reason=attempts", it.PlanningID, it.UserID)
+		_ = r.Storage.MarkOutboxDroppedAttempts(it.PlanningID, it.UserID, n, "attempts")
 		return
 	}
-	_ = r.Storage.MarkOutboxRetry(it.PlanningID, n, now.Add(backoff(n)))
+	_ = r.Storage.MarkOutboxRetry(it.PlanningID, it.UserID, n, now.Add(backoff(n)))
 }
 
 func (r *Runner) isLinked(userID, patientID int64) (bool, error) {
@@ -221,7 +237,7 @@ func (r *Runner) isLinked(userID, patientID int64) (bool, error) {
 func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now time.Time, loc *time.Location) (reason string, retry bool, patientName string) {
 	ok, err := r.isLinked(it.UserID, it.PatientID)
 	if err != nil {
-		log.Printf("booking notice: IsLinked planning=%d: %v", it.PlanningID, err)
+		log.Printf("booking notice: class=storage_error op=IsLinked planning_id=%d user_id=%d", it.PlanningID, it.UserID)
 		return "", true, ""
 	}
 	if !ok {
@@ -254,6 +270,9 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 	}
 	if !reminders.CanNotify(live.MessengerNotify, live.BotConsentService, live.NoSMSNotify, live.IsWaitlist) {
 		return "consent", false, ""
+	}
+	if r.serviceFilter().ExcludedID(live.Service, live.ServiceID) {
+		return "excluded_service", false, ""
 	}
 	appt, err := time.ParseInLocation(apptLayout, live.DateConsultation, loc)
 	if err != nil {

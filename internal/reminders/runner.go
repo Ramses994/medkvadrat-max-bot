@@ -8,6 +8,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/servicefilter"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
 
@@ -34,7 +35,15 @@ type Runner struct {
 	LinkAllowlist []int64
 	LinkAllowAll  bool
 	Policy        *policy.Manager
+	ServiceFilter *servicefilter.Filter // nil → built-in defaults
 	Now           func() time.Time
+}
+
+func (r *Runner) serviceFilter() servicefilter.Filter {
+	if r.ServiceFilter == nil {
+		return servicefilter.Default()
+	}
+	return *r.ServiceFilter
 }
 
 func (r *Runner) now() time.Time {
@@ -52,7 +61,7 @@ func (r *Runner) Tick(ctx context.Context) {
 
 	linked, err := r.Storage.DistinctPatientIDs()
 	if err != nil {
-		log.Printf("reminders: DistinctPatientIDs: %v", err)
+		log.Printf("reminders: class=storage_error op=DistinctPatientIDs")
 		return
 	}
 	var targetPatients []int64
@@ -82,9 +91,11 @@ func (r *Runner) Tick(ctx context.Context) {
 }
 
 func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now time.Time, loc *time.Location) {
+	var activeUserID int64
 	defer func() {
 		if rec := recover(); rec != nil {
-			log.Printf("reminders: panic processing planning_id=%d: %v", appt.PlanningID, rec)
+			log.Printf("reminders: class=panic planning_id=%d patient_id=%d user_id=%d", appt.PlanningID, appt.PatientID, activeUserID)
+			_ = rec
 		}
 	}()
 
@@ -101,7 +112,7 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 
 	users, err := r.Storage.UsersByPatientID(appt.PatientID)
 	if err != nil {
-		log.Printf("reminders: UsersByPatientID(%d): %v", appt.PatientID, err)
+		log.Printf("reminders: class=storage_error op=UsersByPatientID patient_id=%d", appt.PatientID)
 		return
 	}
 	if len(users) == 0 {
@@ -112,24 +123,27 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 		log.Printf("skip planning=%d reason=consent", appt.PlanningID)
 		return
 	}
+	if r.serviceFilter().ExcludedID(appt.Service, appt.ServiceID) {
+		log.Printf("skip planning=%d patient=%d reason=excluded_service", appt.PlanningID, appt.PatientID)
+		return
+	}
 
 	text := FormatMessage(appt.PatientName, appt.BranchID, appt.BranchCode, appt.DoctorName, appt.Service, apptTime)
 
 	for _, kind := range kinds {
-		sent, err := r.Storage.WasReminderSent(appt.PlanningID, string(kind))
-		if err != nil {
-			log.Printf("reminders: WasReminderSent(%d,%s): %v", appt.PlanningID, kind, err)
-			continue
-		}
-		if sent {
-			continue
-		}
-
-		var delivered bool
 		for _, u := range users {
+			activeUserID = u.UserID
+			sent, err := r.Storage.WasReminderSent(appt.PlanningID, string(kind), u.UserID)
+			if err != nil {
+				log.Printf("reminders: class=storage_error op=WasReminderSent planning_id=%d user_id=%d", appt.PlanningID, u.UserID)
+				continue
+			}
+			if sent {
+				continue
+			}
 			linked, err := r.Storage.IsLinked(u.UserID, appt.PatientID)
 			if err != nil {
-				log.Printf("reminders: IsLinked user=%d planning=%d: %v", u.UserID, appt.PlanningID, err)
+				log.Printf("reminders: class=storage_error op=IsLinked user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
 				continue
 			}
 			if !linked {
@@ -145,18 +159,17 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 				log.Printf("skip planning=%d user=%d reason=recheck", appt.PlanningID, u.UserID)
 				continue
 			}
-			if err := r.Messenger.SendToUser(ctx, u.UserID, text, appt.PlanningID, appt.ApptVersion); err != nil {
-				log.Printf("reminders: send user=%d planning=%d kind=%s: %v", u.UserID, appt.PlanningID, kind, err)
+			if r.serviceFilter().ExcludedID(live.Service, live.ServiceID) {
+				log.Printf("skip planning=%d patient=%d reason=excluded_service", appt.PlanningID, appt.PatientID)
 				continue
 			}
-			delivered = true
-			break
-		}
-		if !delivered {
-			continue
-		}
-		if err := r.Storage.MarkReminderSent(appt.PlanningID, string(kind)); err != nil {
-			log.Printf("reminders: MarkReminderSent(%d,%s): %v", appt.PlanningID, kind, err)
+			if err := r.Messenger.SendToUser(ctx, u.UserID, text, appt.PlanningID, appt.ApptVersion); err != nil {
+				log.Printf("reminders: class=send_failed user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
+				continue
+			}
+			if err := r.Storage.MarkReminderSent(appt.PlanningID, string(kind), u.UserID); err != nil {
+				log.Printf("reminders: class=storage_error op=MarkReminderSent planning_id=%d user_id=%d", appt.PlanningID, u.UserID)
+			}
 		}
 	}
 }

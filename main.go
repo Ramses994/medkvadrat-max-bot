@@ -17,6 +17,7 @@ import (
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/notices"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/reminders"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/servicefilter"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
 
@@ -92,6 +93,9 @@ func main() {
 	if len(cfg.ReminderAllowlistPatients) == 0 {
 		log.Printf("WARNING: REMINDER_ALLOWLIST_PATIENTS is empty — reminders and booking notices disabled for everyone")
 	}
+	// nil names → built-in «Проверка карты» / «Заявка в КЦ»; explicit CSV overrides names.
+	svcFilter := servicefilter.New(cfg.NotifyExcludedServices, cfg.NotifyExcludedServiceIDs)
+	svcFilterPtr := &svcFilter
 	if cfg.ReminderEnabled {
 		runner := &reminders.Runner{
 			Gateway:       gw,
@@ -101,6 +105,7 @@ func main() {
 			LinkAllowlist: cfg.BotLinkAllowlistPatients,
 			LinkAllowAll:  cfg.BotLinkAllowAll,
 			Policy:        policyMgr,
+			ServiceFilter: svcFilterPtr,
 		}
 		go reminders.Start(ctx, cfg.ReminderTick, runner)
 		log.Printf("Планировщик напоминаний запущен (тик %s)", cfg.ReminderTick)
@@ -120,6 +125,7 @@ func main() {
 			LinkAllowAll:  cfg.BotLinkAllowAll,
 			ReminderAllow: cfg.ReminderAllowlistPatients,
 			Policy:        policyMgr,
+			ServiceFilter: svcFilterPtr,
 		})
 		log.Println("Уведомления о новых записях включены (тик 60s)")
 	}

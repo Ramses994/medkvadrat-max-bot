@@ -64,7 +64,7 @@ func TestR1_RecipientUnlinkedOtherRemains(t *testing.T) {
 	if send.n != 0 {
 		t.Fatal("unlinked recipient must not receive")
 	}
-	status, reason, _, err := st.OutboxLookup(71)
+	status, reason, _, err := st.OutboxLookup(71, 2)
 	if err != nil || status != "dropped" || reason != "unlinked" {
 		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 	}
@@ -94,7 +94,7 @@ func TestR1_LinkReadErrorIsRetryNotDrop(t *testing.T) {
 	if send.n != 0 {
 		t.Fatal("must not send on storage error")
 	}
-	status, reason, attempts, err := st.OutboxLookup(72)
+	status, reason, attempts, err := st.OutboxLookup(72, 1)
 	if err != nil || status != "pending" || reason == "unlinked" || attempts != 1 {
 		t.Fatalf("status=%s reason=%s attempts=%d err=%v", status, reason, attempts, err)
 	}
@@ -135,7 +135,7 @@ func TestR2_HealthyItemAfterHundred503(t *testing.T) {
 	send := &fakeSend{}
 	r := &Runner{Gateway: gw, Storage: st, Sender: send, LinkAllow: []int64{100}, ReminderAllow: []int64{100}, Now: func() time.Time { return now }}
 	r.Tick(context.Background())
-	st1, _, a1, _ := st.OutboxLookup(1)
+	st1, _, a1, _ := st.OutboxLookup(1, 1)
 	if st1 != "pending" || a1 != 1 {
 		t.Fatalf("item1 status=%s attempts=%d", st1, a1)
 	}
@@ -147,8 +147,9 @@ func TestR2_HealthyItemAfterHundred503(t *testing.T) {
 	if send.n != 1 {
 		t.Fatalf("item 101 must send on first or second cycle, n=%d", send.n)
 	}
-	st101, _, _, err := st.OutboxLookup(101)
+	st101, _, _, err := st.OutboxLookup(101, 1)
 	if err != nil || st101 != "sent" {
 		t.Fatalf("101 status=%s err=%v", st101, err)
 	}
 }
+

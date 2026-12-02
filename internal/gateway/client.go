@@ -72,6 +72,7 @@ type DueReminder struct {
 	PatientName       string `json:"patient_name"`
 	DoctorName        string `json:"doctor_name"`
 	Service           string `json:"service"`
+	ServiceID         int64  `json:"service_id"`
 	IsWaitlist        bool   `json:"is_waitlist"`
 	MessengerNotify   *int   `json:"messenger_notify"`
 	BotConsentService string `json:"bot_consent_service"`
