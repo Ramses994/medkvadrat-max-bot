@@ -112,7 +112,7 @@ func TestPatientSelection_UsesShownOrderWhenSearchReverses(t *testing.T) {
 	if err := h.handleAuthentication(context.Background(), 1, 42, "+79991112233"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(fm.messages[0], "1. Т. Т., 1985") || !strings.Contains(fm.messages[0], "2. М. Д., 1980") || strings.Contains(fm.messages[0], "Тест Тестовый") || strings.Contains(fm.messages[0], "Мартынов Дмитрий") {
+	if !strings.Contains(fm.messages[0], "1. Тест Тестовый, 1985") || !strings.Contains(fm.messages[0], "2. Мартынов Дмитрий, 1980") {
 		t.Fatalf("list=%q", fm.messages[0])
 	}
 	_, ids, _, _, ok, err := st.PendingChoice(42, time.Now())

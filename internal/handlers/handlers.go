@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/displayname"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/linkallow"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
@@ -135,6 +136,9 @@ func (h *Handler) OnMessageCreated(ctx context.Context, u *maxclient.Update) err
 	}
 
 	lowerText := strings.ToLower(text)
+	if isHelpCommand(lowerText) {
+		return h.max.SendMessage(ctx, chatID, helpText)
+	}
 	if lowerText == "/logout" || lowerText == "сменить номер" || lowerText == "отвязать" {
 		if err := h.storage.DeletePendingChoice(userID); err != nil {
 			log.Printf("pending choice delete user=%d: %v", userID, err)
@@ -197,11 +201,16 @@ func (h *Handler) sendWelcome(ctx context.Context, chatID int64, link *storage.U
 		if !h.effectiveLinkAllow().Allowed(link.PatientID) {
 			return h.sendTestMode(ctx, chatID)
 		}
+		name := displayname.GreetingName(link.FullName)
+		if name == "" {
+			name = "пациент"
+		}
 		return h.max.SendMessage(ctx, chatID, fmt.Sprintf(
 			"Здравствуйте, %s!\n"+
 				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.\n"+
+				"Справка: «Помощь» или /help.\n"+
 				"(Для смены профиля отправьте «Сменить номер»)",
-			link.FullName))
+			name))
 	}
 	return h.askContact(ctx, chatID, contactGreeting)
 }
@@ -262,8 +271,9 @@ func (h *Handler) handleAuthentication(ctx context.Context, chatID, userID int64
 		h.logLink(userID, int64(p.PatientID), "linked")
 		if err := h.max.SendMessage(ctx, chatID, fmt.Sprintf(
 			"Здравствуйте, %s!\n\n"+
-				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.",
-			p.FullName)); err != nil {
+				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.\n"+
+				"Справка: «Помощь» или /help.",
+			greetingOrFallback(p.FullName))); err != nil {
 			return err
 		}
 		return h.maybeConsent(ctx, chatID, userID, int64(p.PatientID))
@@ -432,6 +442,7 @@ func (h *Handler) confirmBirth(ctx context.Context, chatID, userID int64, phone 
 	if err := h.max.SendMessage(ctx, chatID, fmt.Sprintf(
 		"Вы успешно авторизовались как %s! ✅\n\n"+
 			"Отправьте «Мои анализы», чтобы посмотреть результаты.\n"+
+			"Справка: «Помощь» или /help.\n"+
 			"(Для выбора другого профиля отправьте «Сменить номер»)",
 		selected.FullName)); err != nil {
 		return err
@@ -467,14 +478,32 @@ func parseBirthDate(text string, loc *time.Location) (time.Time, bool) {
 func (h *Handler) handleAuthenticated(ctx context.Context, chatID int64, link *storage.UserLink, text string) error {
 	lower := strings.ToLower(text)
 	switch {
+	case isHelpCommand(lower):
+		return h.max.SendMessage(ctx, chatID, helpText)
 	case strings.Contains(lower, "анализ"):
 		return h.sendLabPanels(ctx, chatID, link)
 	default:
 		return h.max.SendMessage(ctx, chatID,
-			"Пока я умею только отправлять результаты анализов.\n"+
-				"Напишите «Мои анализы».\n"+
+			"Пока я умею показывать результаты анализов и присылать напоминания о записи.\n"+
+				"Напишите «Мои анализы» или «Помощь».\n"+
 				"(Для отвязки текущего профиля напишите «Сменить номер»).")
 	}
+}
+
+func isHelpCommand(lower string) bool {
+	switch lower {
+	case "/help", "help", "помощь", "справка", "команды":
+		return true
+	default:
+		return false
+	}
+}
+
+func greetingOrFallback(full string) string {
+	if name := displayname.GreetingName(full); name != "" {
+		return name
+	}
+	return "пациент"
 }
 
 func (h *Handler) sendLabPanels(ctx context.Context, chatID int64, link *storage.UserLink) error {

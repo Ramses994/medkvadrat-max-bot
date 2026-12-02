@@ -113,7 +113,7 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 		return
 	}
 
-	text := FormatMessage(appt.BranchID, appt.BranchCode, appt.DoctorName, appt.Service, apptTime)
+	text := FormatMessage(appt.PatientName, appt.BranchID, appt.BranchCode, appt.DoctorName, appt.Service, apptTime)
 
 	for _, kind := range kinds {
 		sent, err := r.Storage.WasReminderSent(appt.PlanningID, string(kind))

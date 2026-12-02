@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/branches"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/displayname"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
 )
 
@@ -46,20 +47,32 @@ func appointmentBody(branchID int, branchCode, doctorName, service string, appt 
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func FormatMessage(branchID int, branchCode, doctorName, service string, appt time.Time) string {
+func FormatMessage(patientName string, branchID int, branchCode, doctorName, service string, appt time.Time) string {
+	hello := greetingLine(patientName)
 	return fmt.Sprintf(
-		"Напоминание о приёме в клинике МедКвадрат.\n\n%s\n\nЕсли планы изменились, свяжитесь с регистратурой: %s",
+		"%sНапоминание о приёме в клинике МедКвадрат.\n\n%s\n\nЕсли планы изменились, свяжитесь с регистратурой: %s",
+		hello,
 		appointmentBody(branchID, branchCode, doctorName, service, appt),
 		registryPhone,
 	)
 }
 
-func FormatBookingNotice(branchID int, branchCode, doctorName, service string, appt time.Time) string {
+func FormatBookingNotice(patientName string, branchID int, branchCode, doctorName, service string, appt time.Time) string {
+	hello := greetingLine(patientName)
 	return fmt.Sprintf(
-		"Вы записаны на приём в клинике МедКвадрат.\n\n%s\n\nНапомним накануне. Если планы изменятся, позвоните в регистратуру: %s",
+		"%sВы записаны на приём в клинике МедКвадрат.\n\n%s\n\nНапомним накануне. Если планы изменятся, позвоните в регистратуру: %s",
+		hello,
 		appointmentBody(branchID, branchCode, doctorName, service, appt),
 		registryPhone,
 	)
+}
+
+func greetingLine(patientName string) string {
+	name := displayname.GreetingName(patientName)
+	if name == "" {
+		return ""
+	}
+	return fmt.Sprintf("Здравствуйте, %s!\n\n", name)
 }
 
 func ConfirmationKeyboard(planningID int64, apptVersion string) [][]maxclient.CallbackButton {

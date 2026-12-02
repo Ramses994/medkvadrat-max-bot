@@ -177,7 +177,7 @@ func (r *Runner) sendOutbox(ctx context.Context, it *storage.OutboxItem, now tim
 		_ = r.Storage.MarkOutboxRetry(it.PlanningID, it.Attempts, now)
 		return
 	}
-	reason, retry := r.outboxRecheck(ctx, it, now, loc)
+	reason, retry, patientName := r.outboxRecheck(ctx, it, now, loc)
 	if retry {
 		r.failAttempt(it, now)
 		return
@@ -188,7 +188,7 @@ func (r *Runner) sendOutbox(ctx context.Context, it *storage.OutboxItem, now tim
 		return
 	}
 	appt, _ := time.ParseInLocation(apptLayout, it.DateConsultation, loc)
-	text := reminders.FormatBookingNotice(it.BranchID, it.BranchCode, it.DoctorName, it.Service, appt)
+	text := reminders.FormatBookingNotice(patientName, it.BranchID, it.BranchCode, it.DoctorName, it.Service, appt)
 	if err := r.Sender.SendText(ctx, it.UserID, text); err != nil {
 		log.Printf("booking notice: send planning=%d patient=%d: %v", it.PlanningID, it.PatientID, err)
 		r.failAttempt(it, now)
@@ -218,56 +218,56 @@ func (r *Runner) isLinked(userID, patientID int64) (bool, error) {
 	return r.Storage.IsLinked(userID, patientID)
 }
 
-func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now time.Time, loc *time.Location) (reason string, retry bool) {
+func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now time.Time, loc *time.Location) (reason string, retry bool, patientName string) {
 	ok, err := r.isLinked(it.UserID, it.PatientID)
 	if err != nil {
 		log.Printf("booking notice: IsLinked planning=%d: %v", it.PlanningID, err)
-		return "", true
+		return "", true, ""
 	}
 	if !ok {
-		return "unlinked", false
+		return "unlinked", false, ""
 	}
 	if r.Policy != nil {
 		if len(r.Policy.AudienceForBookings([]int64{it.PatientID})) == 0 {
-			return "not_allowed", false
+			return "not_allowed", false, ""
 		}
 	} else if len(reminders.BookingAudience([]int64{it.PatientID}, r.linkAllow([]int64{it.PatientID}), r.ReminderAllow)) == 0 {
-		return "not_allowed", false
+		return "not_allowed", false, ""
 	}
 	live, err := r.Gateway.BookingByPlanningID(ctx, it.PlanningID)
 	if err != nil {
 		var ge *gateway.Error
 		if errors.As(err, &ge) && ge.Status == 404 {
-			return "cancelled", false
+			return "cancelled", false, ""
 		}
 		log.Printf("booking notice: refresh planning=%d: %v", it.PlanningID, err)
-		return "", true
+		return "", true, ""
 	}
 	if live.Cancelled || live.Status != 0 {
-		return "cancelled", false
+		return "cancelled", false, ""
 	}
 	if live.PatientID != it.PatientID {
-		return "changed", false
+		return "changed", false, ""
 	}
 	if live.ApptVersion != it.ApptVersion {
-		return "changed", false
+		return "changed", false, ""
 	}
 	if !reminders.CanNotify(live.MessengerNotify, live.BotConsentService, live.NoSMSNotify, live.IsWaitlist) {
-		return "consent", false
+		return "consent", false, ""
 	}
 	appt, err := time.ParseInLocation(apptLayout, live.DateConsultation, loc)
 	if err != nil {
-		return "changed", false
+		return "changed", false, ""
 	}
 	if appt.Sub(now) < minLead {
-		return "too_late", false
+		return "too_late", false, ""
 	}
 	it.BranchID = live.BranchID
 	it.BranchCode = live.BranchCode
 	it.DoctorName = live.DoctorName
 	it.Service = live.Service
 	it.DateConsultation = live.DateConsultation
-	return "", false
+	return "", false, live.PatientName
 }
 
 func backoff(attempts int) time.Duration {
