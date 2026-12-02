@@ -73,7 +73,7 @@ func New(path string) (*Storage, error) {
 	);
 
 	CREATE TABLE IF NOT EXISTS notice_outbox (
-		planning_id INTEGER PRIMARY KEY,
+		planning_id INTEGER NOT NULL,
 		patient_id INTEGER NOT NULL,
 		user_id INTEGER NOT NULL,
 		branch_id INTEGER NOT NULL DEFAULT 0,
@@ -89,7 +89,8 @@ func New(path string) (*Storage, error) {
 		created_at DATETIME NOT NULL DEFAULT '',
 		attempts INTEGER NOT NULL DEFAULT 0,
 		next_try_at DATETIME NOT NULL,
-		status TEXT NOT NULL
+		status TEXT NOT NULL,
+		PRIMARY KEY (planning_id, user_id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_notice_outbox_pending ON notice_outbox(status, next_try_at);
 
@@ -127,6 +128,10 @@ func New(path string) (*Storage, error) {
 	if err := migrate(db); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if err := migrateNoticeOutboxCompositePK(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("миграция notice_outbox pk: %w", err)
 	}
 	if err := backfillBoundAtNS(db); err != nil {
 		_ = db.Close()

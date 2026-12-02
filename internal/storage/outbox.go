@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -53,7 +54,7 @@ INSERT INTO notice_outbox (
   planning_id, patient_id, user_id, branch_id, branch_code, doctor_name, service,
   date_consultation, messenger_notify, no_sms_notify, is_waitlist, appt_version, created_at, attempts, next_try_at, status
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending')
-ON CONFLICT(planning_id) DO NOTHING`,
+ON CONFLICT(planning_id, user_id) DO NOTHING`,
 			it.PlanningID, it.PatientID, it.UserID, it.BranchID, it.BranchCode, it.DoctorName, it.Service,
 			it.DateConsultation, notify, noSMS, waitlist, it.ApptVersion, now.UTC().Format("2006-01-02 15:04:05"),
 			now.UTC().Format("2006-01-02 15:04:05"),
@@ -76,7 +77,7 @@ SELECT planning_id, patient_id, user_id, branch_id, branch_code, doctor_name, se
        date_consultation, messenger_notify, no_sms_notify, is_waitlist, appt_version, attempts, status, created_at, next_try_at
 FROM notice_outbox
 WHERE status = 'pending' AND next_try_at <= ?
-ORDER BY next_try_at, planning_id
+ORDER BY next_try_at, planning_id, user_id
 LIMIT ?`, now.UTC().Format("2006-01-02 15:04:05"), limit)
 	if err != nil {
 		return nil, err
@@ -105,27 +106,27 @@ LIMIT ?`, now.UTC().Format("2006-01-02 15:04:05"), limit)
 	return out, rows.Err()
 }
 
-func (s *Storage) MarkOutboxSent(planningID int64) error {
-	_, err := s.db.Exec(`UPDATE notice_outbox SET status='sent' WHERE planning_id=?`, planningID)
+func (s *Storage) MarkOutboxSent(planningID, userID int64) error {
+	_, err := s.db.Exec(`UPDATE notice_outbox SET status='sent' WHERE planning_id=? AND user_id=?`, planningID, userID)
 	return err
 }
 
-func (s *Storage) MarkOutboxRetry(planningID int64, attempts int, next time.Time) error {
-	_, err := s.db.Exec(`UPDATE notice_outbox SET attempts=?, next_try_at=?, status='pending' WHERE planning_id=?`,
-		attempts, next.UTC().Format("2006-01-02 15:04:05"), planningID)
+func (s *Storage) MarkOutboxRetry(planningID, userID int64, attempts int, next time.Time) error {
+	_, err := s.db.Exec(`UPDATE notice_outbox SET attempts=?, next_try_at=?, status='pending' WHERE planning_id=? AND user_id=?`,
+		attempts, next.UTC().Format("2006-01-02 15:04:05"), planningID, userID)
 	return err
 }
 
-func (s *Storage) MarkOutboxDropped(planningID int64, reason string) error {
-	return s.MarkOutboxDroppedAttempts(planningID, -1, reason)
+func (s *Storage) MarkOutboxDropped(planningID, userID int64, reason string) error {
+	return s.MarkOutboxDroppedAttempts(planningID, userID, -1, reason)
 }
 
-func (s *Storage) MarkOutboxDroppedAttempts(planningID int64, attempts int, reason string) error {
+func (s *Storage) MarkOutboxDroppedAttempts(planningID, userID int64, attempts int, reason string) error {
 	if attempts < 0 {
-		_, err := s.db.Exec(`UPDATE notice_outbox SET status='dropped', drop_reason=? WHERE planning_id=?`, reason, planningID)
+		_, err := s.db.Exec(`UPDATE notice_outbox SET status='dropped', drop_reason=? WHERE planning_id=? AND user_id=?`, reason, planningID, userID)
 		return err
 	}
-	_, err := s.db.Exec(`UPDATE notice_outbox SET status='dropped', drop_reason=?, attempts=? WHERE planning_id=?`, reason, attempts, planningID)
+	_, err := s.db.Exec(`UPDATE notice_outbox SET status='dropped', drop_reason=?, attempts=? WHERE planning_id=? AND user_id=?`, reason, attempts, planningID, userID)
 	return err
 }
 
@@ -139,8 +140,8 @@ func parseOutboxTime(s string) time.Time {
 	return time.Time{}
 }
 
-func (s *Storage) OutboxLookup(planningID int64) (status, reason string, attempts int, err error) {
-	err = s.db.QueryRow(`SELECT status, drop_reason, attempts FROM notice_outbox WHERE planning_id=?`, planningID).
+func (s *Storage) OutboxLookup(planningID, userID int64) (status, reason string, attempts int, err error) {
+	err = s.db.QueryRow(`SELECT status, drop_reason, attempts FROM notice_outbox WHERE planning_id=? AND user_id=?`, planningID, userID).
 		Scan(&status, &reason, &attempts)
 	return
 }
@@ -148,4 +149,70 @@ func (s *Storage) OutboxLookup(planningID int64) (status, reason string, attempt
 func EncodeCursor(createdAt string, planningID int64) (string, error) {
 	b, err := json.Marshal(map[string]any{"created_at": createdAt, "planning_id": planningID})
 	return string(b), err
+}
+
+// migrateNoticeOutboxCompositePK switches PRIMARY KEY from planning_id to (planning_id, user_id).
+func migrateNoticeOutboxCompositePK(db *sql.DB) error {
+	var schema string
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='notice_outbox'`).Scan(&schema)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("notice_outbox schema: %w", err)
+	}
+	if strings.Contains(strings.ToUpper(schema), "PRIMARY KEY(PLANNING_ID, USER_ID)") ||
+		strings.Contains(strings.ToUpper(schema), "PRIMARY KEY (PLANNING_ID, USER_ID)") {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`
+CREATE TABLE notice_outbox_new (
+  planning_id INTEGER NOT NULL,
+  patient_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  branch_id INTEGER NOT NULL DEFAULT 0,
+  branch_code TEXT NOT NULL DEFAULT '',
+  doctor_name TEXT NOT NULL DEFAULT '',
+  service TEXT NOT NULL DEFAULT '',
+  date_consultation TEXT NOT NULL DEFAULT '',
+  messenger_notify INTEGER,
+  no_sms_notify INTEGER NOT NULL DEFAULT 0,
+  is_waitlist INTEGER NOT NULL DEFAULT 0,
+  appt_version TEXT NOT NULL DEFAULT '',
+  drop_reason TEXT NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_try_at DATETIME NOT NULL,
+  status TEXT NOT NULL,
+  PRIMARY KEY (planning_id, user_id)
+)`); err != nil {
+		return fmt.Errorf("notice_outbox_new: %w", err)
+	}
+	if _, err := tx.Exec(`
+INSERT INTO notice_outbox_new (
+  planning_id, patient_id, user_id, branch_id, branch_code, doctor_name, service,
+  date_consultation, messenger_notify, no_sms_notify, is_waitlist, appt_version,
+  drop_reason, created_at, attempts, next_try_at, status
+)
+SELECT planning_id, patient_id, user_id, branch_id, branch_code, doctor_name, service,
+  date_consultation, messenger_notify, no_sms_notify, is_waitlist, appt_version,
+  drop_reason, created_at, attempts, next_try_at, status
+FROM notice_outbox`); err != nil {
+		return fmt.Errorf("notice_outbox copy: %w", err)
+	}
+	if _, err := tx.Exec(`DROP TABLE notice_outbox`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE notice_outbox_new RENAME TO notice_outbox`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_notice_outbox_pending ON notice_outbox(status, next_try_at)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
