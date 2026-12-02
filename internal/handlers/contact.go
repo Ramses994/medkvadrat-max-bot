@@ -21,7 +21,9 @@ const (
 	helpText          = "Я бот сети клиник МедКвадрат.\n\n" +
 		"Команды:\n" +
 		"• «Мои анализы» — последние результаты исследований\n" +
-		"• «Сменить номер» / «Отвязать» / /logout — сменить профиль или номер\n" +
+		"• «Сменить номер» / «Отвязать» / /logout — отвязка текущего профиля; затем снова отправьте контакт и при необходимости выберите карточку\n" +
+		"• «Включить уведомления» / «Отключить уведомления» — служебные сообщения о записи для текущей карточки\n" +
+		"• «Отписаться от акций» — отключить рекламные сообщения\n" +
 		"• «Помощь» / /help — эта справка\n\n" +
 		"Напоминания о записи приходят только для привязанного профиля и только если для этой карточки разрешены сообщения. " +
 		"Если к одному номеру относится несколько карточек, выберите свою по ФИО и году рождения."
@@ -156,6 +158,18 @@ func adult(birth string, today time.Time) bool {
 
 func profileLabel(full, birth string) string {
 	return displayname.ProfileLabel(full, birth)
+}
+
+func profileLabels(patients []gateway.Patient) []string {
+	refs := make([]displayname.ProfileRef, len(patients))
+	for i, p := range patients {
+		refs[i] = displayname.ProfileRef{
+			FullName:  p.FullName,
+			BirthDate: p.BirthDate,
+			PatientID: int64(p.PatientID),
+		}
+	}
+	return displayname.ProfileLabels(refs)
 }
 
 func (h *Handler) logLink(userID, patientID int64, outcome string) {

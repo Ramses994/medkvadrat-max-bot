@@ -1,44 +1,34 @@
 package displayname
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestGreetingName(t *testing.T) {
 	cases := []struct {
 		in, want string
 	}{
 		{"Иванов Иван Иванович", "Иван Иванович"},
+		{"Иван Иванович", "Иван Иванович"},
+		{"Ван Дамм Иван Иванович", "Иван Иванович"},
+		{"Иван Иванович Иванов", "Иван Иванович"},
 		{"Иванов Иван", "Иван"},
 		{"Иван", "Иван"},
 		{"  Иванов   Иван   Иванович  ", "Иван Иванович"},
-		{"Иванов Иван Иванович Мл.", "Иван Иванович"},
 		{"Петров Пётр Петрович", "Пётр Петрович"},
+		{"Сидорова Анна Ивановна", "Анна Ивановна"},
 		{"", ""},
-		// third token already ends the given name — do not duplicate
-		{"Смирнов Иван Иванович Иванович", "Иван Иванович"},
-		// given already ends with patronymic token (ё/е)
-		{"Орлов Иван Иванович", "Иван Иванович"},
+		// no clear patronymic among 3+ tokens → neutral
+		{"А Б В", ""},
+		{"Смирнов А Б В", ""},
+		// surname + duplicated patronymic token → first given+patronym pair
+		{"Иванов Иванович Иванович", "Иванов Иванович"},
 	}
 	for _, tc := range cases {
 		if got := GreetingName(tc.in); got != tc.want {
 			t.Fatalf("GreetingName(%q)=%q want %q", tc.in, got, tc.want)
 		}
-	}
-	// PRENOM is already "Иван Иванович" when PATRONYME repeats as fourth field — covered above.
-	if got := GreetingName("Смирнов Иван Иванович"); got != "Иван Иванович" {
-		t.Fatalf("got %q", got)
-	}
-}
-
-func TestGreetingName_GivenAlreadyHasPatronym(t *testing.T) {
-	// Two-field middle: surname + "Иван Иванович" as one token is impossible via Fields;
-	// simulate via three tokens where given ends with patronymic words already joined would need
-	// "Иванов" "Иван Иванович" — Fields splits that. Exercise endsWithPatronym via:
-	if got := GreetingName("Иванов Иван Иванович"); got != "Иван Иванович" {
-		t.Fatalf("got %q", got)
-	}
-	// When given == patronymic (single token equals), still return it once.
-	if got := GreetingName("Иванов Иванович Иванович"); got != "Иванович" {
-		t.Fatalf("got %q", got)
 	}
 }
 
@@ -49,13 +39,45 @@ func TestProfileLabel(t *testing.T) {
 		{"Щебетова Елена Владимировна", "1986-03-15", "Щебетова Елена Владимировна, 1986"},
 		{"Иванов Иван", "1990-01-02", "Иванов Иван, 1990"},
 		{"Иванов Иван Иванович", "", "Иванов Иван Иванович"},
-		{"", "1986-01-01", "1986"},
-		{"  ", "abcd", ""},
+		{"", "1986-01-01", "Профиль, 1986"},
+		{"  ", "abcd", "Профиль"},
+		{"", "", "Профиль"},
 		{"Мартынов Дмитрий", "1980-05-02", "Мартынов Дмитрий, 1980"},
+		// must not treat DD.MM.YYYY as year
+		{"Иванов Иван", "15.03.1986", "Иванов Иван"},
 	}
 	for _, tc := range cases {
-		if got := ProfileLabel(tc.full, tc.birth); got != tc.want {
+		got := ProfileLabel(tc.full, tc.birth)
+		if got != tc.want {
 			t.Fatalf("ProfileLabel(%q,%q)=%q want %q", tc.full, tc.birth, got, tc.want)
 		}
+		if strings.Contains(got, "03-15") || strings.Contains(got, "15.03") {
+			t.Fatalf("full birth date leaked: %q", got)
+		}
+	}
+}
+
+func TestProfileLabels_TwinsSameInitialsAndBirth(t *testing.T) {
+	refs := []ProfileRef{
+		{FullName: "Иванов Иван Иванович", BirthDate: "2010-01-01", PatientID: 101},
+		{FullName: "Иванов Иван Иванович", BirthDate: "2010-01-01", PatientID: 102},
+	}
+	got := ProfileLabels(refs)
+	if len(got) != 2 || got[0] == got[1] {
+		t.Fatalf("twins must differ: %#v", got)
+	}
+	for i, label := range got {
+		if !strings.Contains(label, "Иванов Иван Иванович, 2010") {
+			t.Fatalf("label[%d]=%q", i, label)
+		}
+		if !strings.Contains(label, "карточка") {
+			t.Fatalf("collision must add card id: %q", label)
+		}
+		if strings.Contains(label, "01-01") || strings.Contains(label, "01.01") {
+			t.Fatalf("full birth date leaked: %q", label)
+		}
+	}
+	if !strings.Contains(got[0], "101") || !strings.Contains(got[1], "102") {
+		t.Fatalf("ids missing: %#v", got)
 	}
 }

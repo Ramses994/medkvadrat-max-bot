@@ -1,10 +1,14 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log"
 	"strings"
 	"testing"
 
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
 )
 
@@ -27,6 +31,31 @@ func TestProfileLabel_FullFIOAndYear(t *testing.T) {
 	}
 }
 
+func TestAskWhichAdult_TwinsSameInitialsAndBirthDisambiguate(t *testing.T) {
+	gw := &fakeGW{patients: []gateway.Patient{
+		{PatientID: 101, FullName: "Иванов Иван Иванович", BirthDate: "1990-05-05"},
+		{PatientID: 102, FullName: "Иванов Иван Иванович", BirthDate: "1990-05-05"},
+	}}
+	h, _ := testHandler(t, []int64{101, 102}, gw)
+	fm := h.max.(*fakeMax)
+	if err := h.handleAuthentication(context.Background(), 1, 42, "+79991112233"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fm.messages) == 0 {
+		t.Fatal("no list")
+	}
+	list := fm.messages[0]
+	if !strings.Contains(list, "карточка 101") || !strings.Contains(list, "карточка 102") {
+		t.Fatalf("twins must be disambiguated without full DOB: %q", list)
+	}
+	if strings.Contains(list, "05-05") || strings.Contains(list, "05.05") {
+		t.Fatalf("full birth date leaked before verification: %q", list)
+	}
+	if !strings.Contains(list, "отправьте «Сменить номер»") || strings.Contains(list, "нажмите «Сменить номер»") {
+		t.Fatalf("must say отправьте, not нажмите: %q", list)
+	}
+}
+
 func TestHelpCommand_BeforeAndAfterLink(t *testing.T) {
 	h, st := testHandler(t, []int64{10}, &fakeGW{})
 	msg := &fakeMax{}
@@ -35,8 +64,11 @@ func TestHelpCommand_BeforeAndAfterLink(t *testing.T) {
 	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "/help")); err != nil {
 		t.Fatal(err)
 	}
-	if len(msg.messages) != 1 || !strings.Contains(msg.messages[0], "Мои анализы") || !strings.Contains(msg.messages[0], "/help") {
-		t.Fatalf("help=%v", msg.messages)
+	help := msg.messages[0]
+	for _, need := range []string{"Мои анализы", "/help", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "отправьте контакт"} {
+		if !strings.Contains(help, need) {
+			t.Fatalf("help missing %q in %q", need, help)
+		}
 	}
 
 	if err := st.LinkVerified(7, 10, "79990000000", "Иванов Иван Иванович", h.today()); err != nil {
@@ -70,6 +102,29 @@ func TestSendWelcome_UsesGreetingName(t *testing.T) {
 	}
 	if strings.Contains(msg.messages[0], "Иванов Иван Иванович!") {
 		t.Fatalf("welcome must not dump surname in greeting: %q", msg.messages[0])
+	}
+}
+
+func TestHandleAuthentication_GatewayError_NoRawLeakInLogs(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	secret := "phone=+79991234567 code=OTP-SECRET raw=boom"
+	gw := &fakeGW{searchErr: errors.New("gateway failed " + secret)}
+	h, _ := testHandler(t, []int64{10}, gw)
+	if err := h.handleAuthentication(context.Background(), 1, 42, "+79991112233"); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "class=gateway_error") || !strings.Contains(out, "user=42") {
+		t.Fatalf("expected safe class log, got %q", out)
+	}
+	for _, leak := range []string{secret, "+79991234567", "OTP-SECRET", "gateway failed"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("sensitive value leaked %q in %q", leak, out)
+		}
 	}
 }
 

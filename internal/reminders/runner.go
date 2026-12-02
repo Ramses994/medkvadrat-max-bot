@@ -90,7 +90,7 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 
 	apptTime, err := time.ParseInLocation(apptTimeLayout, appt.DateConsultation, loc)
 	if err != nil {
-		log.Printf("reminders: parse date_consultation %q planning_id=%d: %v", appt.DateConsultation, appt.PlanningID, err)
+		log.Printf("reminders: class=date_consultation_parse_failed planning_id=%d", appt.PlanningID)
 		return
 	}
 
