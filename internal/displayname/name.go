@@ -33,10 +33,17 @@ func GreetingName(full string) string {
 		// Typical Medialog "Фамилия Имя" without patronymic.
 		return parts[1]
 	default:
+		// Collect every plausible «Имя Отчество» pair. Compound surnames that
+		// themselves look patronymic (e.g. «Де Гуревич Иван Иванович») yield
+		// multiple pairs — stay neutral instead of guessing the first match.
+		var matches []string
 		for i := 1; i < len(parts); i++ {
 			if looksLikePatronymic(parts[i]) && !looksLikePatronymic(parts[i-1]) {
-				return joinGivenPatronym(parts[i-1], parts[i])
+				matches = append(matches, joinGivenPatronym(parts[i-1], parts[i]))
 			}
+		}
+		if len(matches) == 1 {
+			return matches[0]
 		}
 		return ""
 	}

@@ -100,7 +100,7 @@ func (r *Runner) Tick(ctx context.Context) {
 	for {
 		page, err := r.Gateway.NewBookings(ctx, targets, cursor, pageLimit)
 		if err != nil {
-			log.Printf("booking notice: gateway: %v", err)
+			log.Printf("booking notice: class=gateway_error op=NewBookings")
 			r.flushOutbox(ctx, now)
 			return
 		}
@@ -240,7 +240,7 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 		if errors.As(err, &ge) && ge.Status == 404 {
 			return "cancelled", false, ""
 		}
-		log.Printf("booking notice: refresh planning=%d: %v", it.PlanningID, err)
+		log.Printf("booking notice: class=gateway_error op=BookingByPlanningID planning_id=%d patient_id=%d user_id=%d", it.PlanningID, it.PatientID, it.UserID)
 		return "", true, ""
 	}
 	if live.Cancelled || live.Status != 0 {

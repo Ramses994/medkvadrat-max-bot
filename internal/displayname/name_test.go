@@ -22,7 +22,12 @@ func TestGreetingName(t *testing.T) {
 		// no clear patronymic among 3+ tokens → neutral
 		{"А Б В", ""},
 		{"Смирнов А Б В", ""},
-		// surname + duplicated patronymic token → first given+patronym pair
+		// surname ending in -евич looks like patronymic → multiple pairs → neutral
+		{"Де Гуревич Иван Иванович", ""},
+		{"Ван Гуревич Пётр Петрович", ""},
+		// single false-positive-looking surname without a second pair stays a pair
+		{"Гуревич Иван Иванович", "Иван Иванович"},
+		// second token is the only non-patronymic→patronymic pair (third is skipped)
 		{"Иванов Иванович Иванович", "Иванов Иванович"},
 	}
 	for _, tc := range cases {
