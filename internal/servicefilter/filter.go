@@ -1,6 +1,7 @@
 package servicefilter
 
 import (
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -43,6 +44,15 @@ func New(names, codes []string) Filter {
 		}
 	}
 	return f
+}
+
+// ExcludedID is Excluded with a numeric Medialog PL_EXAM_ID / service_id.
+func (f Filter) ExcludedID(service string, serviceID int64) bool {
+	code := ""
+	if serviceID > 0 {
+		code = strconv.FormatInt(serviceID, 10)
+	}
+	return f.Excluded(service, code)
 }
 
 // Excluded reports whether service name (and optional numeric/code token) must be skipped.

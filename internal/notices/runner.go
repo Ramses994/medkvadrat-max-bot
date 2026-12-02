@@ -116,7 +116,7 @@ func (r *Runner) Tick(ctx context.Context) {
 		}
 		var items []storage.OutboxItem
 		for _, row := range page.Items {
-			if sf.Excluded(row.Service, "") {
+			if sf.ExcludedID(row.Service, row.ServiceID) {
 				log.Printf("booking notice skipped planning=%d patient=%d reason=excluded_service", row.PlanningID, row.PatientID)
 				continue
 			}
@@ -271,7 +271,7 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 	if !reminders.CanNotify(live.MessengerNotify, live.BotConsentService, live.NoSMSNotify, live.IsWaitlist) {
 		return "consent", false, ""
 	}
-	if r.serviceFilter().Excluded(live.Service, "") {
+	if r.serviceFilter().ExcludedID(live.Service, live.ServiceID) {
 		return "excluded_service", false, ""
 	}
 	appt, err := time.ParseInLocation(apptLayout, live.DateConsultation, loc)

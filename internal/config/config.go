@@ -95,10 +95,15 @@ func Load() (*Config, error) {
 	cfg.PilotPolicyPoll = time.Duration(pollSec) * time.Second
 
 	if raw := strings.TrimSpace(os.Getenv("NOTIFY_EXCLUDED_SERVICES")); raw != "" {
-		cfg.NotifyExcludedServices = parseCSVStrings(raw)
+		if parsed := parseCSVStrings(raw); len(parsed) > 0 {
+			cfg.NotifyExcludedServices = parsed
+		}
+		// ",,," / whitespace-only CSV → keep nil so built-in exclusions stay active.
 	}
 	if raw := strings.TrimSpace(os.Getenv("NOTIFY_EXCLUDED_SERVICE_IDS")); raw != "" {
-		cfg.NotifyExcludedServiceIDs = parseCSVStrings(raw)
+		if parsed := parseCSVStrings(raw); len(parsed) > 0 {
+			cfg.NotifyExcludedServiceIDs = parsed
+		}
 	}
 
 	return cfg, nil

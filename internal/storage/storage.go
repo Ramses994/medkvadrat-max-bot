@@ -63,8 +63,9 @@ func New(path string) (*Storage, error) {
 	CREATE TABLE IF NOT EXISTS reminder_log (
 		planning_id INTEGER NOT NULL,
 		kind        TEXT    NOT NULL,
+		user_id     INTEGER NOT NULL DEFAULT 0,
 		sent_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		PRIMARY KEY (planning_id, kind)
+		PRIMARY KEY (planning_id, kind, user_id)
 	);
 
 	CREATE TABLE IF NOT EXISTS kv (
@@ -132,6 +133,10 @@ func New(path string) (*Storage, error) {
 	if err := migrateNoticeOutboxCompositePK(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("миграция notice_outbox pk: %w", err)
+	}
+	if err := migrateReminderLogUserPK(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("миграция reminder_log pk: %w", err)
 	}
 	if err := backfillBoundAtNS(db); err != nil {
 		_ = db.Close()
@@ -494,11 +499,14 @@ func (s *Storage) DistinctPatientIDs() ([]int64, error) {
 	return out, rows.Err()
 }
 
-func (s *Storage) WasReminderSent(planningID int64, kind string) (bool, error) {
+func (s *Storage) WasReminderSent(planningID int64, kind string, userID int64) (bool, error) {
 	var n int
+	// user_id=0 is a legacy "global" mark from before per-recipient tracking.
 	err := s.db.QueryRow(`
-		SELECT 1 FROM reminder_log WHERE planning_id = ? AND kind = ? LIMIT 1`,
-		planningID, kind).Scan(&n)
+		SELECT 1 FROM reminder_log
+		WHERE planning_id = ? AND kind = ? AND (user_id = ? OR user_id = 0)
+		LIMIT 1`,
+		planningID, kind, userID).Scan(&n)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -508,9 +516,9 @@ func (s *Storage) WasReminderSent(planningID int64, kind string) (bool, error) {
 	return true, nil
 }
 
-func (s *Storage) MarkReminderSent(planningID int64, kind string) error {
+func (s *Storage) MarkReminderSent(planningID int64, kind string, userID int64) error {
 	_, err := s.db.Exec(`
-		INSERT OR IGNORE INTO reminder_log (planning_id, kind) VALUES (?, ?)`,
-		planningID, kind)
+		INSERT OR IGNORE INTO reminder_log (planning_id, kind, user_id) VALUES (?, ?, ?)`,
+		planningID, kind, userID)
 	return err
 }

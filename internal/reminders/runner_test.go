@@ -220,7 +220,7 @@ func TestRunner_RecheckStopsTheSecondReminderAfterRevoke(t *testing.T) {
 	if len(msg.sent) != 1 {
 		t.Fatalf("sent %v", msg.sent)
 	}
-	sent, err := store.WasReminderSent(12, "d1")
+	sent, err := store.WasReminderSent(12, "d1", 42)
 	if err != nil || sent {
 		t.Fatalf("second marked=%v err=%v", sent, err)
 	}
@@ -249,7 +249,7 @@ func TestRunner_RecheckErrorDoesNotSendOrMark(t *testing.T) {
 		Now: func() time.Time { return msk(2026, time.June, 23, 10, 30) },
 	}
 	r.Tick(context.Background())
-	sent, err := store.WasReminderSent(11, "d1")
+	sent, err := store.WasReminderSent(11, "d1", 42)
 	if err != nil || sent || len(msg.sent) != 0 {
 		t.Fatalf("sent=%v marked=%v err=%v", msg.sent, sent, err)
 	}
@@ -288,7 +288,7 @@ func TestRunner_SecondRecipientSeesTheRevokeAfterTheFirstSendFails(t *testing.T)
 		Now: func() time.Time { return msk(2026, time.June, 23, 10, 30) },
 	}
 	r.Tick(context.Background())
-	marked, err := store.WasReminderSent(11, "d1")
+	marked, err := store.WasReminderSent(11, "d1", 1)
 	if err != nil || marked || len(msg.sent) != 0 || gw.bookingCalls < 2 {
 		t.Fatalf("sent=%v marked=%v bookings=%d err=%v", msg.sent, marked, gw.bookingCalls, err)
 	}

@@ -91,9 +91,11 @@ func (r *Runner) Tick(ctx context.Context) {
 }
 
 func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now time.Time, loc *time.Location) {
+	var activeUserID int64
 	defer func() {
 		if rec := recover(); rec != nil {
-			log.Printf("reminders: panic processing planning_id=%d: %v", appt.PlanningID, rec)
+			log.Printf("reminders: class=panic planning_id=%d patient_id=%d user_id=%d", appt.PlanningID, appt.PatientID, activeUserID)
+			_ = rec
 		}
 	}()
 
@@ -121,7 +123,7 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 		log.Printf("skip planning=%d reason=consent", appt.PlanningID)
 		return
 	}
-	if r.serviceFilter().Excluded(appt.Service, "") {
+	if r.serviceFilter().ExcludedID(appt.Service, appt.ServiceID) {
 		log.Printf("skip planning=%d patient=%d reason=excluded_service", appt.PlanningID, appt.PatientID)
 		return
 	}
@@ -129,17 +131,16 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 	text := FormatMessage(appt.PatientName, appt.BranchID, appt.BranchCode, appt.DoctorName, appt.Service, apptTime)
 
 	for _, kind := range kinds {
-		sent, err := r.Storage.WasReminderSent(appt.PlanningID, string(kind))
-		if err != nil {
-			log.Printf("reminders: class=storage_error op=WasReminderSent planning_id=%d", appt.PlanningID)
-			continue
-		}
-		if sent {
-			continue
-		}
-
-		var delivered bool
 		for _, u := range users {
+			activeUserID = u.UserID
+			sent, err := r.Storage.WasReminderSent(appt.PlanningID, string(kind), u.UserID)
+			if err != nil {
+				log.Printf("reminders: class=storage_error op=WasReminderSent planning_id=%d user_id=%d", appt.PlanningID, u.UserID)
+				continue
+			}
+			if sent {
+				continue
+			}
 			linked, err := r.Storage.IsLinked(u.UserID, appt.PatientID)
 			if err != nil {
 				log.Printf("reminders: class=storage_error op=IsLinked user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
@@ -158,7 +159,7 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 				log.Printf("skip planning=%d user=%d reason=recheck", appt.PlanningID, u.UserID)
 				continue
 			}
-			if r.serviceFilter().Excluded(live.Service, "") {
+			if r.serviceFilter().ExcludedID(live.Service, live.ServiceID) {
 				log.Printf("skip planning=%d patient=%d reason=excluded_service", appt.PlanningID, appt.PatientID)
 				continue
 			}
@@ -166,13 +167,9 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 				log.Printf("reminders: class=send_failed user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
 				continue
 			}
-			delivered = true
-		}
-		if !delivered {
-			continue
-		}
-		if err := r.Storage.MarkReminderSent(appt.PlanningID, string(kind)); err != nil {
-			log.Printf("reminders: class=storage_error op=MarkReminderSent planning_id=%d", appt.PlanningID)
+			if err := r.Storage.MarkReminderSent(appt.PlanningID, string(kind), u.UserID); err != nil {
+				log.Printf("reminders: class=storage_error op=MarkReminderSent planning_id=%d user_id=%d", appt.PlanningID, u.UserID)
+			}
 		}
 	}
 }

@@ -13,8 +13,50 @@ import (
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/reminders"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/servicefilter"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
+
+func TestTick_ExcludedServiceIDNotEnqueuedWhenReady(t *testing.T) {
+	st, err := storage.New(t.TempDir() + "/nid.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.LinkVerified(1, 100, "79990000000", "A", time.Now())
+	now := time.Date(2026, 6, 23, 12, 0, 0, 0, reminders.MoscowLocation())
+	raw, _ := storage.EncodeCursor("2026-06-23 10:00:00.000", 0)
+	_ = st.SetKV(storage.BookingNoticeCursorKey, raw)
+
+	row := consentRow(15, 100)
+	row.Service = "Терапия"
+	row.ServiceID = 1042
+	f := servicefilter.New(nil, []string{"1042"})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[100],"reminder_allowlist":[100],"notifications_disabled":[],"revoked_patients":[]}}`))
+	}))
+	defer srv.Close()
+	mgr := policy.NewManager(gateway.New(srv.URL, "t"), st, []int64{100}, []int64{100}, false)
+	mgr.SyncOnce(context.Background())
+	if !mgr.Ready() {
+		t.Fatal("Ready")
+	}
+
+	gw := &fakeGW{pages: []gateway.NewBookingsPage{{Items: []gateway.NewBooking{row}}}}
+	send := &fakeSend{}
+	r := &Runner{
+		Gateway: gw, Storage: st, Sender: send, Policy: mgr, ServiceFilter: &f,
+		Now: func() time.Time { return now },
+	}
+	r.Tick(context.Background())
+	if send.n != 0 {
+		t.Fatalf("service_id exclusion must block, n=%d", send.n)
+	}
+	if _, _, _, err := st.OutboxLookup(15, 1); err == nil {
+		t.Fatal("must not enqueue excluded service_id")
+	}
+}
 
 func TestTick_ExcludedServiceNotEnqueued(t *testing.T) {
 	st, err := storage.New(t.TempDir() + "/n.db")

@@ -151,6 +151,51 @@ func EncodeCursor(createdAt string, planningID int64) (string, error) {
 	return string(b), err
 }
 
+// migrateReminderLogUserPK switches PRIMARY KEY to (planning_id, kind, user_id).
+func migrateReminderLogUserPK(db *sql.DB) error {
+	var schema string
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='reminder_log'`).Scan(&schema)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reminder_log schema: %w", err)
+	}
+	upper := strings.ToUpper(schema)
+	if strings.Contains(upper, "PRIMARY KEY(PLANNING_ID, KIND, USER_ID)") ||
+		strings.Contains(upper, "PRIMARY KEY (PLANNING_ID, KIND, USER_ID)") {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`
+CREATE TABLE reminder_log_new (
+  planning_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  user_id INTEGER NOT NULL DEFAULT 0,
+  sent_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (planning_id, kind, user_id)
+)`); err != nil {
+		return fmt.Errorf("reminder_log_new: %w", err)
+	}
+	// Preserve legacy rows as user_id=0 (global mark for that planning/kind).
+	if _, err := tx.Exec(`
+INSERT INTO reminder_log_new (planning_id, kind, user_id, sent_at)
+SELECT planning_id, kind, 0, sent_at FROM reminder_log`); err != nil {
+		return fmt.Errorf("reminder_log copy: %w", err)
+	}
+	if _, err := tx.Exec(`DROP TABLE reminder_log`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE reminder_log_new RENAME TO reminder_log`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // migrateNoticeOutboxCompositePK switches PRIMARY KEY from planning_id to (planning_id, user_id).
 func migrateNoticeOutboxCompositePK(db *sql.DB) error {
 	var schema string

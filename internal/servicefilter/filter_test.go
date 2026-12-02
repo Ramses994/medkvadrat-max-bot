@@ -49,3 +49,10 @@ func TestNew_ExplicitEmptyNamesDisablesDefaults(t *testing.T) {
 		t.Fatal("empty names must disable defaults")
 	}
 }
+
+func TestNew_NilNamesKeepsBuiltIns(t *testing.T) {
+	f := New(nil, nil)
+	if !f.Excluded("Проверка карты", "") || !f.Excluded("Заявка в КЦ", "") {
+		t.Fatal("nil names must keep built-ins")
+	}
+}
