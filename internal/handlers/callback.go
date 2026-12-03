@@ -59,6 +59,13 @@ func (h *Handler) OnMessageCallback(ctx context.Context, u *maxclient.Update) er
 		}
 		return h.onConsentCallback(ctx, cb.CallbackID, userID, cb.Payload)
 	}
+	chatID := int64(0)
+	if u.Message != nil && u.Message.Recipient != nil {
+		chatID = u.Message.Recipient.ChatID
+	}
+	if cb.Payload == helpCallbackOpen {
+		return h.onHelpCallback(ctx, cb.CallbackID, chatID)
+	}
 	callbackID := cb.CallbackID
 	answer := func(text string) error {
 		return h.max.AnswerCallback(ctx, callbackID, text)
@@ -68,11 +75,6 @@ func (h *Handler) OnMessageCallback(ctx context.Context, u *maxclient.Update) er
 	if cb.User != nil {
 		userID = cb.User.UserID
 	}
-	chatID := int64(0)
-	if u.Message != nil && u.Message.Recipient != nil {
-		chatID = u.Message.Recipient.ChatID
-	}
-
 	action, planningID, apptVersion, ok := apptconfirm.ParsePayload(cb.Payload)
 	if !ok {
 		log.Printf("message_callback bad payload chat_id=%d user_id=%d", chatID, userID)

@@ -18,16 +18,44 @@ const (
 	contactTypedPhone = "Чтобы подтвердить номер, нажмите кнопку „Поделиться контактом“ ниже"
 	contactNotOwn     = "Отправьте, пожалуйста, свой контакт кнопкой ниже"
 	contactNotFound   = "По этому номеру не нашли пациента. Обратитесь в регистратуру: +7 (499) 288-88-14"
+	helpButtonLabel   = "ПОМОЩЬ"
+	helpCallbackOpen  = "help:open"
 	helpText          = "Я бот сети клиник МедКвадрат.\n\n" +
+		"Привязка номера:\n" +
+		"• Отправьте контакт кнопкой „Поделиться контактом“ — бот свяжет MAX с вашей картой в клинике.\n" +
+		"• Если на один номер несколько карточек, выберите свой профиль по ФИО и году рождения.\n\n" +
 		"Команды:\n" +
 		"• «Мои анализы» — последние результаты исследований\n" +
-		"• «Сменить номер» / «Отвязать» / /logout — отвязка текущего профиля; затем снова отправьте контакт и при необходимости выберите карточку\n" +
+		"• «Сменить номер» / «Отвязать» / /logout — отвязка; затем снова отправьте контакт и при необходимости выберите карточку\n" +
 		"• «Включить уведомления» / «Отключить уведомления» — служебные сообщения о записи для текущей карточки\n" +
 		"• «Отписаться от акций» — отключить рекламные сообщения\n" +
-		"• «Помощь» / /help — эта справка\n\n" +
-		"Напоминания о записи приходят только для привязанного профиля и только если для этой карточки разрешены сообщения. " +
-		"Если к одному номеру относится несколько карточек, выберите свою по ФИО и году рождения."
+		"• «Помощь», «ПОМОЩЬ» / /help / справка / команды — эта справка\n\n" +
+		"Напоминания о записи приходят только для привязанного профиля и только если для этой карточки разрешены сообщения."
 )
+
+func helpInlineKeyboard() [][]maxclient.CallbackButton {
+	return [][]maxclient.CallbackButton{{
+		{Type: "callback", Text: helpButtonLabel, Payload: helpCallbackOpen},
+	}}
+}
+
+func (h *Handler) sendHelp(ctx context.Context, chatID int64) error {
+	return h.max.SendMessageWithKeyboard(ctx, chatID, false, helpText, helpInlineKeyboard())
+}
+
+func (h *Handler) sendLinkedGreeting(ctx context.Context, chatID int64, text string) error {
+	return h.max.SendMessageWithKeyboard(ctx, chatID, false, text, helpInlineKeyboard())
+}
+
+func (h *Handler) onHelpCallback(ctx context.Context, callbackID string, chatID int64) error {
+	if err := h.max.AnswerCallback(ctx, callbackID, ""); err != nil {
+		return err
+	}
+	if chatID == 0 {
+		return nil
+	}
+	return h.sendHelp(ctx, chatID)
+}
 
 func (h *Handler) today() time.Time {
 	loc, err := time.LoadLocation("Europe/Moscow")

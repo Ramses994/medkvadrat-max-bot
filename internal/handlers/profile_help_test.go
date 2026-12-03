@@ -10,6 +10,7 @@ import (
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
 
 func TestProfileLabel_FullFIOAndYear(t *testing.T) {
@@ -65,10 +66,13 @@ func TestHelpCommand_BeforeAndAfterLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	help := msg.messages[0]
-	for _, need := range []string{"Мои анализы", "/help", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "отправьте контакт"} {
+	for _, need := range []string{"Мои анализы", "/help", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "отправьте контакт", "году рождения"} {
 		if !strings.Contains(help, need) {
 			t.Fatalf("help missing %q in %q", need, help)
 		}
+	}
+	if !helpKeyboardPresent(msg) {
+		t.Fatalf("/help must include ПОМОЩЬ button: keyboards=%v", msg.keyboards)
 	}
 
 	if err := st.LinkVerified(7, 10, "79990000000", "Иванов Иван Иванович", h.today()); err != nil {
@@ -80,6 +84,73 @@ func TestHelpCommand_BeforeAndAfterLink(t *testing.T) {
 	}
 	if len(msg.messages) != 1 || !strings.Contains(msg.messages[0], "Сменить номер") {
 		t.Fatalf("auth help=%v", msg.messages)
+	}
+	if !helpKeyboardPresent(msg) {
+		t.Fatalf("auth help must include ПОМОЩЬ button: keyboards=%v", msg.keyboards)
+	}
+
+	msg.messages = nil
+	msg.keyboards = nil
+	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "ПОМОЩЬ")); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.messages) != 1 || !strings.Contains(msg.messages[0], "Мои анализы") {
+		t.Fatalf("uppercase help=%v", msg.messages)
+	}
+}
+
+func helpKeyboardPresent(fm *fakeMax) bool {
+	for _, kb := range fm.keyboards {
+		for _, row := range kb.rows {
+			for _, btn := range row {
+				if btn.Payload == helpCallbackOpen && btn.Text == helpButtonLabel {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func TestHelpCallback_OpenSendsHelp(t *testing.T) {
+	st, err := storage.New(t.TempDir() + "/b.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	fm := &fakeMax{}
+	h := &Handler{max: fm, gateway: &fakeGW{}, storage: st}
+	u := &maxclient.Update{
+		Callback: &maxclient.Callback{CallbackID: "cb-help", Payload: helpCallbackOpen, User: &maxclient.User{UserID: 7}},
+		Message:  &maxclient.Message{Recipient: &maxclient.Recipient{ChatID: 1, ChatType: "dialog"}},
+	}
+	if err := h.OnMessageCallback(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	if len(fm.messages) != 1 || !strings.Contains(fm.messages[0], "/help") {
+		t.Fatalf("help callback messages=%v", fm.messages)
+	}
+	if !helpKeyboardPresent(fm) {
+		t.Fatalf("help callback must reattach keyboard: %v", fm.keyboards)
+	}
+}
+
+func TestSendWelcome_Verified_HasHelpButton(t *testing.T) {
+	h, st := testHandler(t, []int64{10}, &fakeGW{})
+	fm := &fakeMax{}
+	h.max = fm
+	if err := st.LinkVerified(5, 10, "79990000000", "Иванов Иван Иванович", h.today()); err != nil {
+		t.Fatal(err)
+	}
+	link, err := st.GetByUserID(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.sendWelcome(context.Background(), 1, link); err != nil {
+		t.Fatal(err)
+	}
+	if !helpKeyboardPresent(fm) {
+		t.Fatalf("welcome must include help button: %v", fm.keyboards)
 	}
 }
 
