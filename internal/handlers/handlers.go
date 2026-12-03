@@ -137,7 +137,7 @@ func (h *Handler) OnMessageCreated(ctx context.Context, u *maxclient.Update) err
 
 	lowerText := strings.ToLower(text)
 	if isHelpCommand(lowerText) {
-		return h.max.SendMessage(ctx, chatID, helpText)
+		return h.sendHelp(ctx, chatID)
 	}
 	if lowerText == "/logout" || lowerText == "сменить номер" || lowerText == "отвязать" {
 		if err := h.storage.DeletePendingChoice(userID); err != nil {
@@ -205,7 +205,7 @@ func (h *Handler) sendWelcome(ctx context.Context, chatID int64, link *storage.U
 		if name == "" {
 			name = "пациент"
 		}
-		return h.max.SendMessage(ctx, chatID, fmt.Sprintf(
+		return h.sendLinkedGreeting(ctx, chatID, fmt.Sprintf(
 			"Здравствуйте, %s!\n"+
 				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.\n"+
 				"Справка: «Помощь» или /help.\n"+
@@ -269,7 +269,7 @@ func (h *Handler) handleAuthentication(ctx context.Context, chatID, userID int64
 		}
 		_ = h.storage.DeletePendingChoice(userID)
 		h.logLink(userID, int64(p.PatientID), "linked")
-		if err := h.max.SendMessage(ctx, chatID, fmt.Sprintf(
+		if err := h.sendLinkedGreeting(ctx, chatID, fmt.Sprintf(
 			"Здравствуйте, %s!\n\n"+
 				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.\n"+
 				"Справка: «Помощь» или /help.",
@@ -441,7 +441,7 @@ func (h *Handler) confirmBirth(ctx context.Context, chatID, userID int64, phone 
 		return fmt.Errorf("storage.DeletePendingChoice: %w", err)
 	}
 	h.logLink(userID, selectedID, "linked")
-	if err := h.max.SendMessage(ctx, chatID, fmt.Sprintf(
+	if err := h.sendLinkedGreeting(ctx, chatID, fmt.Sprintf(
 		"Вы успешно авторизовались как %s! ✅\n\n"+
 			"Отправьте «Мои анализы», чтобы посмотреть результаты.\n"+
 			"Справка: «Помощь» или /help.\n"+
@@ -481,7 +481,7 @@ func (h *Handler) handleAuthenticated(ctx context.Context, chatID int64, link *s
 	lower := strings.ToLower(text)
 	switch {
 	case isHelpCommand(lower):
-		return h.max.SendMessage(ctx, chatID, helpText)
+		return h.sendHelp(ctx, chatID)
 	case strings.Contains(lower, "анализ"):
 		return h.sendLabPanels(ctx, chatID, link)
 	default:
@@ -493,8 +493,9 @@ func (h *Handler) handleAuthenticated(ctx context.Context, chatID int64, link *s
 }
 
 func isHelpCommand(lower string) bool {
-	switch lower {
+	switch strings.TrimSpace(lower) {
 	case "/help", "help", "помощь", "справка", "команды":
+		// «ПОМОЩЬ» → «помощь» after ToLower.
 		return true
 	default:
 		return false
