@@ -33,6 +33,7 @@ type memMsg struct {
 	userIDs []int64
 	text    string
 	err     error
+	errFor  map[int64]error
 	calls   int
 }
 
@@ -40,6 +41,11 @@ func (m *memMsg) SendToUser(_ context.Context, userID int64, text string) error 
 	m.calls++
 	m.userIDs = append(m.userIDs, userID)
 	m.text = text
+	if m.errFor != nil {
+		if err, ok := m.errFor[userID]; ok {
+			return err
+		}
+	}
 	return m.err
 }
 
@@ -134,21 +140,51 @@ func TestDeliver_MultiBindingChooser(t *testing.T) {
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Fatalf("status=%d", w.Code)
+		t.Fatalf("check=1 status=%d", w.Code)
 	}
 	if msg.calls != 2 {
-		t.Fatalf("sends=%d", msg.calls)
+		t.Fatalf("check=2 sends=%d", msg.calls)
 	}
 	var env envelope
 	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=3 decode_class=%t", err != nil)
 	}
 	ids, _ := env.Data["patient_ids"].([]any)
 	if len(ids) != 2 || ids[0].(float64) != 10 || ids[1].(float64) != 20 {
-		t.Fatalf("patient_ids=%v", env.Data["patient_ids"])
+		t.Fatalf("check=4 ids_n=%d", len(ids))
 	}
 	if env.Data["patient_id"].(float64) != 10 {
-		t.Fatalf("primary=%v", env.Data["patient_id"])
+		t.Fatalf("check=5 primary_mismatch")
+	}
+}
+
+func TestDeliver_PartialSendKeepsSuccessfulBindings(t *testing.T) {
+	msg := &memMsg{errFor: map[int64]error{
+		43: &maxclient.APIError{Kind: "max_api_5xx", Status: 503},
+	}}
+	store := &memStore{links: []Link{
+		{UserID: 42, PatientID: 10, Phone: "79990000000"},
+		{UserID: 43, PatientID: 20, Phone: "79990000000"},
+	}}
+	srv := &Server{Token: "secret", Store: store, Messenger: msg}
+	body, _ := json.Marshal(deliverBody{Phone: "79990000000", Code: "111222", TTLSeconds: 300, AllowedPatientIDs: []int64{10, 20}})
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("check=1 status=%d", w.Code)
+	}
+	var env envelope
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("check=2 decode_class=%t", err != nil)
+	}
+	ids, _ := env.Data["patient_ids"].([]any)
+	if len(ids) != 1 || ids[0].(float64) != 10 {
+		t.Fatalf("check=3 ids_n=%d", len(ids))
+	}
+	if env.Data["patient_id"].(float64) != 10 || env.Data["user_id"].(float64) != 42 {
+		t.Fatalf("check=4 primary_mismatch")
 	}
 }
 

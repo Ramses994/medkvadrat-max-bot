@@ -26,6 +26,7 @@ const (
 type Gateway interface {
 	NewBookings(ctx context.Context, patientIDs []int64, cursor *gateway.BookingCursor, limit int) (gateway.NewBookingsPage, error)
 	BookingByPlanningID(ctx context.Context, planningID int64) (gateway.BookingSnapshot, error)
+	SearchByPhone(ctx context.Context, phone string) ([]gateway.Patient, error)
 }
 
 type Sender interface {
@@ -74,11 +75,17 @@ func (r *Runner) Tick(ctx context.Context) {
 		r.flushOutbox(ctx, now)
 		return
 	}
-	var targets []int64
+	var base []int64
 	if r.Policy != nil {
-		targets = r.Policy.AudienceForBookings(linked)
+		base = r.Policy.AudienceForBookings(linked)
 	} else {
-		targets = reminders.BookingAudience(linked, r.linkAllow(linked), r.ReminderAllow)
+		base = reminders.BookingAudience(linked, r.linkAllow(linked), r.ReminderAllow)
+	}
+	targets, err := reminders.ExpandAudienceByPhone(ctx, r.Gateway, r.Storage, base)
+	if err != nil {
+		log.Printf("booking notice: class=gateway_error op=ExpandAudienceByPhone")
+		r.flushOutbox(ctx, now)
+		return
 	}
 	if len(targets) == 0 {
 		r.flushOutbox(ctx, now)
@@ -120,7 +127,7 @@ func (r *Runner) Tick(ctx context.Context) {
 				log.Printf("booking notice skipped planning=%d patient=%d reason=excluded_service", row.PlanningID, row.PatientID)
 				continue
 			}
-			users, err := r.Storage.UsersByPatientID(row.PatientID)
+			users, err := reminders.RecipientsForPatientNotice(r.Storage, row.PatientID, row.PatientPhone)
 			if err != nil || len(users) == 0 {
 				continue
 			}
@@ -227,29 +234,14 @@ func (r *Runner) failAttempt(it *storage.OutboxItem, now time.Time) {
 	_ = r.Storage.MarkOutboxRetry(it.PlanningID, it.UserID, n, now.Add(backoff(n)))
 }
 
-func (r *Runner) isLinked(userID, patientID int64) (bool, error) {
+func (r *Runner) canReceive(userID, patientID int64, patientPhone string) (bool, error) {
 	if r.Linked != nil {
 		return r.Linked(userID, patientID)
 	}
-	return r.Storage.IsLinked(userID, patientID)
+	return r.Storage.CanReceivePatientNotice(userID, patientID, patientPhone)
 }
 
 func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now time.Time, loc *time.Location) (reason string, retry bool, patientName string) {
-	ok, err := r.isLinked(it.UserID, it.PatientID)
-	if err != nil {
-		log.Printf("booking notice: class=storage_error op=IsLinked planning_id=%d user_id=%d", it.PlanningID, it.UserID)
-		return "", true, ""
-	}
-	if !ok {
-		return "unlinked", false, ""
-	}
-	if r.Policy != nil {
-		if len(r.Policy.AudienceForBookings([]int64{it.PatientID})) == 0 {
-			return "not_allowed", false, ""
-		}
-	} else if len(reminders.BookingAudience([]int64{it.PatientID}, r.linkAllow([]int64{it.PatientID}), r.ReminderAllow)) == 0 {
-		return "not_allowed", false, ""
-	}
 	live, err := r.Gateway.BookingByPlanningID(ctx, it.PlanningID)
 	if err != nil {
 		var ge *gateway.Error
@@ -258,6 +250,17 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 		}
 		log.Printf("booking notice: class=gateway_error op=BookingByPlanningID planning_id=%d patient_id=%d user_id=%d", it.PlanningID, it.PatientID, it.UserID)
 		return "", true, ""
+	}
+	ok, err := r.canReceive(it.UserID, it.PatientID, live.PatientPhone)
+	if err != nil {
+		log.Printf("booking notice: class=storage_error op=CanReceive planning_id=%d user_id=%d", it.PlanningID, it.UserID)
+		return "", true, ""
+	}
+	if !ok {
+		return "unlinked", false, ""
+	}
+	if !r.noticeAudienceOK(it.UserID, it.PatientID) {
+		return "not_allowed", false, ""
 	}
 	if live.Cancelled || live.Status != 0 {
 		return "cancelled", false, ""
@@ -287,6 +290,29 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 	it.Service = live.Service
 	it.DateConsultation = live.DateConsultation
 	return "", false, live.PatientName
+}
+
+// noticeAudienceOK allows the booking patient when it is on the allowlists,
+// or when the recipient's own linked card is allowlisted (phone-family notices).
+func (r *Runner) noticeAudienceOK(userID, patientID int64) bool {
+	if r.Policy != nil {
+		if len(r.Policy.AudienceForBookings([]int64{patientID})) > 0 {
+			return true
+		}
+		link, err := r.Storage.GetByUserID(userID)
+		if err != nil || link == nil {
+			return false
+		}
+		return len(r.Policy.AudienceForBookings([]int64{link.PatientID})) > 0
+	}
+	if len(reminders.BookingAudience([]int64{patientID}, r.linkAllow([]int64{patientID}), r.ReminderAllow)) > 0 {
+		return true
+	}
+	link, err := r.Storage.GetByUserID(userID)
+	if err != nil || link == nil || link.PatientID <= 0 {
+		return false
+	}
+	return len(reminders.BookingAudience([]int64{link.PatientID}, r.linkAllow([]int64{link.PatientID}), r.ReminderAllow)) > 0
 }
 
 func backoff(attempts int) time.Duration {

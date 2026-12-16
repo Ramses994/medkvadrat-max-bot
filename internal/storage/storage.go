@@ -494,6 +494,64 @@ func (s *Storage) UsersByPatientID(patientID int64) ([]UserLink, error) {
 	return out, rows.Err()
 }
 
+// VerifiedUsersByPhone returns every confirmed MAX binding for the phone (any patient_id).
+// Used for bot notices/reminders across EMR cards that share a contact number — not for LK OTP ACL.
+func (s *Storage) VerifiedUsersByPhone(phone string) ([]UserLink, error) {
+	phone = strings.TrimSpace(phone)
+	if phone == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT user_id, patient_id, phone, full_name, created_at, bound_at_ns, verified_at
+		FROM user_links
+		WHERE phone = ? AND patient_id > 0 AND verified_at IS NOT NULL AND verified_at != ''
+		ORDER BY verified_at DESC, user_id DESC`, phone)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserLink
+	for rows.Next() {
+		var u UserLink
+		var verified sql.NullString
+		if err := rows.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified); err != nil {
+			return nil, err
+		}
+		if verified.Valid {
+			u.VerifiedAt = verified.String
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// IsVerifiedOnPhone reports whether the MAX user has a confirmed binding on this phone.
+func (s *Storage) IsVerifiedOnPhone(userID int64, phone string) (bool, error) {
+	phone = strings.TrimSpace(phone)
+	if userID <= 0 || phone == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRow(`
+		SELECT COUNT(1) FROM user_links
+		WHERE user_id = ? AND phone = ? AND patient_id > 0
+		  AND verified_at IS NOT NULL AND verified_at != ''`, userID, phone).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// CanReceivePatientNotice is true when the user is linked to the patient card
+// or verified on the same contact phone (family EMR cards for bot notices only).
+func (s *Storage) CanReceivePatientNotice(userID, patientID int64, patientPhone string) (bool, error) {
+	ok, err := s.IsLinked(userID, patientID)
+	if err != nil || ok {
+		return ok, err
+	}
+	return s.IsVerifiedOnPhone(userID, patientPhone)
+}
+
 // DistinctPatientIDs returns all patient_id values from user_links.
 func (s *Storage) DistinctPatientIDs() ([]int64, error) {
 	rows, err := s.db.Query(`SELECT DISTINCT patient_id FROM user_links WHERE patient_id > 0 AND verified_at IS NOT NULL AND verified_at != '' ORDER BY patient_id`)

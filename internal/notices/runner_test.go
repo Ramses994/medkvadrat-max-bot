@@ -59,6 +59,10 @@ func (f *fakeGW) BookingByPlanningID(_ context.Context, planningID int64) (gatew
 	return gateway.BookingSnapshot{}, &gateway.Error{Op: "booking", Status: 404, Code: "NOT_FOUND"}
 }
 
+func (f *fakeGW) SearchByPhone(_ context.Context, _ string) ([]gateway.Patient, error) {
+	return nil, nil
+}
+
 type fakeSend struct {
 	n     int
 	tries int
@@ -477,4 +481,3 @@ func TestOutboxEightFailuresDropped(t *testing.T) {
 		t.Fatal("no successful sends")
 	}
 }
-

@@ -25,6 +25,7 @@ type Messenger interface {
 type DueGateway interface {
 	DueReminders(ctx context.Context, from, to time.Time, patientIDs []int64) ([]gateway.DueReminder, error)
 	BookingByPlanningID(ctx context.Context, planningID int64) (gateway.BookingSnapshot, error)
+	SearchByPhone(ctx context.Context, phone string) ([]gateway.Patient, error)
 }
 
 type Runner struct {
@@ -64,15 +65,20 @@ func (r *Runner) Tick(ctx context.Context) {
 		log.Printf("reminders: class=storage_error op=DistinctPatientIDs")
 		return
 	}
-	var targetPatients []int64
+	var base []int64
 	if r.Policy != nil {
-		targetPatients = r.Policy.AudienceForReminders(linked)
+		base = r.Policy.AudienceForReminders(linked)
 	} else {
 		linkAllow := r.LinkAllowlist
 		if r.LinkAllowAll {
 			linkAllow = linked
 		}
-		targetPatients = ReminderAudience(linked, linkAllow, r.Allowlist)
+		base = ReminderAudience(linked, linkAllow, r.Allowlist)
+	}
+	targetPatients, err := ExpandAudienceByPhone(ctx, r.Gateway, r.Storage, base)
+	if err != nil {
+		log.Printf("reminders: class=gateway_error op=ExpandAudienceByPhone")
+		return
 	}
 	if len(targetPatients) == 0 {
 		return
@@ -110,9 +116,9 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 		return
 	}
 
-	users, err := r.Storage.UsersByPatientID(appt.PatientID)
+	users, err := RecipientsForPatientNotice(r.Storage, appt.PatientID, appt.PatientPhone)
 	if err != nil {
-		log.Printf("reminders: class=storage_error op=UsersByPatientID patient_id=%d", appt.PatientID)
+		log.Printf("reminders: class=storage_error op=RecipientsForPatientNotice patient_id=%d", appt.PatientID)
 		return
 	}
 	if len(users) == 0 {
@@ -141,9 +147,9 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			if sent {
 				continue
 			}
-			linked, err := r.Storage.IsLinked(u.UserID, appt.PatientID)
+			linked, err := r.Storage.CanReceivePatientNotice(u.UserID, appt.PatientID, appt.PatientPhone)
 			if err != nil {
-				log.Printf("reminders: class=storage_error op=IsLinked user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
+				log.Printf("reminders: class=storage_error op=CanReceive user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
 				continue
 			}
 			if !linked {

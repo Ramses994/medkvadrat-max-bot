@@ -182,41 +182,78 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 
 	sendCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	sentUsers := map[int64]struct{}{}
-	patientIDs := make([]int64, 0, len(links))
-	seenPatients := map[int64]struct{}{}
+	// Group patient cards by recipient user so a failed send does not wipe siblings.
+	type userBatch struct {
+		userID     int64
+		patientIDs []int64
+	}
+	order := make([]int64, 0, len(links))
+	byUser := map[int64]*userBatch{}
 	for _, link := range links {
-		if link.PatientID > 0 {
-			if _, ok := seenPatients[link.PatientID]; !ok {
-				seenPatients[link.PatientID] = struct{}{}
-				patientIDs = append(patientIDs, link.PatientID)
+		if link.UserID <= 0 || link.PatientID <= 0 {
+			continue
+		}
+		b, ok := byUser[link.UserID]
+		if !ok {
+			b = &userBatch{userID: link.UserID}
+			byUser[link.UserID] = b
+			order = append(order, link.UserID)
+		}
+		dup := false
+		for _, id := range b.patientIDs {
+			if id == link.PatientID {
+				dup = true
+				break
 			}
 		}
-		if link.UserID <= 0 {
-			continue
+		if !dup {
+			b.patientIDs = append(b.patientIDs, link.PatientID)
 		}
-		if _, ok := sentUsers[link.UserID]; ok {
-			continue
-		}
-		if err := s.Messenger.SendToUser(sendCtx, link.UserID, text); err != nil {
-			kind, status := classifySendError(err)
-			s.logf("otp deliver send failed class=%s status=%d user_id=%d patient_id=%d", kind, status, link.UserID, link.PatientID)
-			writeErr(w, http.StatusBadGateway, "MAX_UNAVAILABLE", "MAX временно недоступен")
-			return
-		}
-		sentUsers[link.UserID] = struct{}{}
 	}
-	if len(patientIDs) == 0 {
+	if len(order) == 0 {
 		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
 		return
 	}
-	primary := links[0]
-	s.logf("otp deliver sent user_id=%d patient_id=%d bindings=%d", primary.UserID, primary.PatientID, len(patientIDs))
+
+	patientIDs := make([]int64, 0, len(links))
+	seenPatients := map[int64]struct{}{}
+	var primaryUser int64
+	var primaryPatient int64
+	failures := 0
+	for _, uid := range order {
+		b := byUser[uid]
+		if err := s.Messenger.SendToUser(sendCtx, b.userID, text); err != nil {
+			kind, status := classifySendError(err)
+			s.logf("otp deliver send failed class=%s status=%d user_id=%d patient_id=%d", kind, status, b.userID, b.patientIDs[0])
+			failures++
+			continue
+		}
+		if primaryUser == 0 {
+			primaryUser = b.userID
+			primaryPatient = b.patientIDs[0]
+		}
+		for _, id := range b.patientIDs {
+			if _, ok := seenPatients[id]; ok {
+				continue
+			}
+			seenPatients[id] = struct{}{}
+			patientIDs = append(patientIDs, id)
+		}
+	}
+	if len(patientIDs) == 0 {
+		if failures > 0 {
+			writeErr(w, http.StatusBadGateway, "MAX_UNAVAILABLE", "MAX временно недоступен")
+			return
+		}
+		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
+		return
+	}
+	s.logf("otp deliver sent user_id=%d patient_id=%d bindings=%d send_failures=%d", primaryUser, primaryPatient, len(patientIDs), failures)
 	writeOK(w, map[string]any{
 		"delivered":   true,
-		"patient_id":  primary.PatientID,
+		"patient_id":  primaryPatient,
 		"patient_ids": patientIDs,
-		"user_id":     primary.UserID,
+		"user_id":     primaryUser,
 	})
 }
 

@@ -45,6 +45,10 @@ func (f *fakeDueGateway) BookingByPlanningID(_ context.Context, planningID int64
 	return gateway.BookingSnapshot{}, errors.New("booking missing")
 }
 
+func (f *fakeDueGateway) SearchByPhone(_ context.Context, _ string) ([]gateway.Patient, error) {
+	return nil, nil
+}
+
 type fakeMessenger struct {
 	sent   []int64
 	err    error
