@@ -272,6 +272,16 @@ func (s *Storage) Close() error {
 // Policy when several confirmed MAX accounts share a phone: ORDER BY verified_at DESC, user_id DESC
 // (stable tie-breaker on equal verified_at). Returns nil, nil if none match.
 func (s *Storage) VerifiedByPhone(phone string, allowedPatientIDs []int64) (*UserLink, error) {
+	links, err := s.VerifiedLinksByPhone(phone, allowedPatientIDs)
+	if err != nil || len(links) == 0 {
+		return nil, err
+	}
+	return &links[0], nil
+}
+
+// VerifiedLinksByPhone returns every confirmed link for phone whose patient_id is in allowed,
+// newest first (verified_at DESC, user_id DESC). Empty slice when none match.
+func (s *Storage) VerifiedLinksByPhone(phone string, allowedPatientIDs []int64) ([]UserLink, error) {
 	phone = strings.TrimSpace(phone)
 	if phone == "" || len(allowedPatientIDs) == 0 {
 		return nil, nil
@@ -303,23 +313,26 @@ func (s *Storage) VerifiedByPhone(phone string, allowedPatientIDs []int64) (*Use
 		FROM user_links
 		WHERE phone = ? AND patient_id > 0 AND verified_at IS NOT NULL AND verified_at != ''
 		  AND patient_id IN (` + strings.Join(placeholders, ",") + `)
-		ORDER BY verified_at DESC, user_id DESC
-		LIMIT 1`
-	row := s.db.QueryRow(q, args...)
-
-	var u UserLink
-	var verified sql.NullString
-	err := row.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+		ORDER BY verified_at DESC, user_id DESC`
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
-	if verified.Valid {
-		u.VerifiedAt = verified.String
+	defer rows.Close()
+
+	var out []UserLink
+	for rows.Next() {
+		var u UserLink
+		var verified sql.NullString
+		if err := rows.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified); err != nil {
+			return nil, err
+		}
+		if verified.Valid {
+			u.VerifiedAt = verified.String
+		}
+		out = append(out, u)
 	}
-	return &u, nil
+	return out, rows.Err()
 }
 
 // GetByUserID — вернёт nil, nil если связки нет (важно: не ошибка).

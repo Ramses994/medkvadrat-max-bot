@@ -23,9 +23,9 @@ type Messenger interface {
 
 // LinkStore looks up confirmed MAX bindings by phone within an allowlist of patients.
 type LinkStore interface {
-	// VerifiedByPhone returns the newest confirmed link for phone whose patient_id is in allowed.
-	// Tie-break: verified_at DESC, user_id DESC.
-	VerifiedByPhone(phone string, allowedPatientIDs []int64) (*Link, error)
+	// VerifiedLinksByPhone returns every confirmed link for phone whose patient_id is in allowed.
+	// Order: verified_at DESC, user_id DESC.
+	VerifiedLinksByPhone(phone string, allowedPatientIDs []int64) ([]Link, error)
 }
 
 // Link is the subset of a verified user_links row needed for OTP delivery.
@@ -160,13 +160,13 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 		ttl = 300
 	}
 
-	link, err := s.Store.VerifiedByPhone(phone, allowed)
+	links, err := s.Store.VerifiedLinksByPhone(phone, allowed)
 	if err != nil {
 		s.logf("otp deliver lookup failed class=storage_error")
 		writeErr(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}
-	if link == nil || link.UserID <= 0 {
+	if len(links) == 0 || links[0].UserID <= 0 {
 		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
 		return
 	}
@@ -182,17 +182,41 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 
 	sendCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	if err := s.Messenger.SendToUser(sendCtx, link.UserID, text); err != nil {
-		kind, status := classifySendError(err)
-		s.logf("otp deliver send failed class=%s status=%d user_id=%d patient_id=%d", kind, status, link.UserID, link.PatientID)
-		writeErr(w, http.StatusBadGateway, "MAX_UNAVAILABLE", "MAX временно недоступен")
+	sentUsers := map[int64]struct{}{}
+	patientIDs := make([]int64, 0, len(links))
+	seenPatients := map[int64]struct{}{}
+	for _, link := range links {
+		if link.PatientID > 0 {
+			if _, ok := seenPatients[link.PatientID]; !ok {
+				seenPatients[link.PatientID] = struct{}{}
+				patientIDs = append(patientIDs, link.PatientID)
+			}
+		}
+		if link.UserID <= 0 {
+			continue
+		}
+		if _, ok := sentUsers[link.UserID]; ok {
+			continue
+		}
+		if err := s.Messenger.SendToUser(sendCtx, link.UserID, text); err != nil {
+			kind, status := classifySendError(err)
+			s.logf("otp deliver send failed class=%s status=%d user_id=%d patient_id=%d", kind, status, link.UserID, link.PatientID)
+			writeErr(w, http.StatusBadGateway, "MAX_UNAVAILABLE", "MAX временно недоступен")
+			return
+		}
+		sentUsers[link.UserID] = struct{}{}
+	}
+	if len(patientIDs) == 0 {
+		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
 		return
 	}
-	s.logf("otp deliver sent user_id=%d patient_id=%d", link.UserID, link.PatientID)
+	primary := links[0]
+	s.logf("otp deliver sent user_id=%d patient_id=%d bindings=%d", primary.UserID, primary.PatientID, len(patientIDs))
 	writeOK(w, map[string]any{
-		"delivered":  true,
-		"patient_id": link.PatientID,
-		"user_id":    link.UserID,
+		"delivered":   true,
+		"patient_id":  primary.PatientID,
+		"patient_ids": patientIDs,
+		"user_id":     primary.UserID,
 	})
 }
 

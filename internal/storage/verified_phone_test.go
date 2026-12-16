@@ -51,4 +51,19 @@ func TestVerifiedByPhone(t *testing.T) {
 	if err != nil || link != nil {
 		t.Fatalf("want nil: %+v err=%v", link, err)
 	}
+
+	all, err := s.VerifiedLinksByPhone("79990000000", []int64{10, 20})
+	if err != nil || len(all) != 3 {
+		t.Fatalf("links_n=%d err=%v", len(all), err)
+	}
+	if all[0].UserID != 5 || all[0].PatientID != 10 {
+		t.Fatalf("newest=%+v", all[0])
+	}
+	pids := map[int64]int{}
+	for _, row := range all {
+		pids[row.PatientID]++
+	}
+	if pids[10] != 2 || pids[20] != 1 {
+		t.Fatalf("pid_counts=%v", pids)
+	}
 }

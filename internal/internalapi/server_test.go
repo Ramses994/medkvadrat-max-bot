@@ -16,26 +16,29 @@ import (
 )
 
 type memStore struct {
-	link *Link
-	err  error
-	got  []int64
+	links []Link
+	err   error
+	got   []int64
 }
 
-func (m *memStore) VerifiedByPhone(_ string, allowed []int64) (*Link, error) {
+func (m *memStore) VerifiedLinksByPhone(_ string, allowed []int64) ([]Link, error) {
 	m.got = append([]int64(nil), allowed...)
-	return m.link, m.err
+	if m.err != nil {
+		return nil, m.err
+	}
+	return append([]Link(nil), m.links...), nil
 }
 
 type memMsg struct {
-	userID int64
-	text   string
-	err    error
-	calls  int
+	userIDs []int64
+	text    string
+	err     error
+	calls   int
 }
 
 func (m *memMsg) SendToUser(_ context.Context, userID int64, text string) error {
 	m.calls++
-	m.userID = userID
+	m.userIDs = append(m.userIDs, userID)
 	m.text = text
 	return m.err
 }
@@ -51,7 +54,7 @@ func TestDeliver_Unauthorized(t *testing.T) {
 }
 
 func TestDeliver_WrongToken(t *testing.T) {
-	srv := &Server{Token: "secret", Store: &memStore{link: &Link{UserID: 1, PatientID: 1}}, Messenger: &memMsg{}}
+	srv := &Server{Token: "secret", Store: &memStore{links: []Link{{UserID: 1, PatientID: 1}}}, Messenger: &memMsg{}}
 	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", strings.NewReader(`{"phone":"7999","code":"1","allowed_patient_ids":[1]}`))
 	req.Header.Set("Authorization", "Bearer wrongtok")
 	w := httptest.NewRecorder()
@@ -89,7 +92,7 @@ func TestDeliver_EmptyAllowed(t *testing.T) {
 
 func TestDeliver_Success(t *testing.T) {
 	msg := &memMsg{}
-	store := &memStore{link: &Link{UserID: 42, PatientID: 10, Phone: "79990000000"}}
+	store := &memStore{links: []Link{{UserID: 42, PatientID: 10, Phone: "79990000000"}}}
 	srv := &Server{Token: "secret", Store: store, Messenger: msg}
 	body, _ := json.Marshal(deliverBody{Phone: "79990000000", Code: "654321", TTLSeconds: 300, AllowedPatientIDs: []int64{10, 20}})
 	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", bytes.NewReader(body))
@@ -99,7 +102,7 @@ func TestDeliver_Success(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
-	if msg.calls != 1 || msg.userID != 42 || !strings.Contains(msg.text, "654321") {
+	if msg.calls != 1 || len(msg.userIDs) != 1 || msg.userIDs[0] != 42 || !strings.Contains(msg.text, "654321") {
 		t.Fatalf("send=%+v", msg)
 	}
 	var env envelope
@@ -109,8 +112,43 @@ func TestDeliver_Success(t *testing.T) {
 	if env.Data["delivered"] != true || env.Data["patient_id"].(float64) != 10 || env.Data["user_id"].(float64) != 42 {
 		t.Fatalf("data=%v", env.Data)
 	}
+	ids, _ := env.Data["patient_ids"].([]any)
+	if len(ids) != 1 || ids[0].(float64) != 10 {
+		t.Fatalf("patient_ids=%v", env.Data["patient_ids"])
+	}
 	if strings.Contains(w.Body.String(), "654321") {
 		t.Fatal("response must not echo the code")
+	}
+}
+
+func TestDeliver_MultiBindingChooser(t *testing.T) {
+	msg := &memMsg{}
+	store := &memStore{links: []Link{
+		{UserID: 42, PatientID: 10, Phone: "79990000000"},
+		{UserID: 43, PatientID: 20, Phone: "79990000000"},
+	}}
+	srv := &Server{Token: "secret", Store: store, Messenger: msg}
+	body, _ := json.Marshal(deliverBody{Phone: "79990000000", Code: "111222", TTLSeconds: 300, AllowedPatientIDs: []int64{10, 20, 99}})
+	req := httptest.NewRequest(http.MethodPost, "/internal/otp/deliver", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	if msg.calls != 2 {
+		t.Fatalf("sends=%d", msg.calls)
+	}
+	var env envelope
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	ids, _ := env.Data["patient_ids"].([]any)
+	if len(ids) != 2 || ids[0].(float64) != 10 || ids[1].(float64) != 20 {
+		t.Fatalf("patient_ids=%v", env.Data["patient_ids"])
+	}
+	if env.Data["patient_id"].(float64) != 10 {
+		t.Fatalf("primary=%v", env.Data["patient_id"])
 	}
 }
 
@@ -143,7 +181,7 @@ func TestDeliver_SendFailDoesNotLogRawMessage(t *testing.T) {
 	var buf bytes.Buffer
 	srv := &Server{
 		Token:     "secret",
-		Store:     &memStore{link: &Link{UserID: 42, PatientID: 10}},
+		Store:     &memStore{links: []Link{{UserID: 42, PatientID: 10}}},
 		Messenger: &memMsg{err: &maxclient.APIError{Kind: "max_api_5xx", Status: 503}},
 		Log:       log.New(&buf, "", 0),
 	}
