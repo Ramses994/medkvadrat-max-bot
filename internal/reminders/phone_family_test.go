@@ -20,7 +20,7 @@ func (f *fakePhoneSearch) SearchByPhone(_ context.Context, phone string) ([]gate
 	return f.byPhone[phone], nil
 }
 
-func TestExpandAudienceByPhone_IncludesFamilyCards(t *testing.T) {
+func TestExpandAudienceByPhone_IncludesMinorFamilyOnly(t *testing.T) {
 	st, err := storage.New(":memory:")
 	if err != nil {
 		t.Fatalf("check=1 storage_class=%t", err != nil)
@@ -32,27 +32,25 @@ func TestExpandAudienceByPhone_IncludesFamilyCards(t *testing.T) {
 	}
 	search := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
 		"79990000000": {
-			{PatientID: 100, FullName: "Adult"},
-			{PatientID: 101, FullName: "Child"},
+			{PatientID: 100, FullName: "Adult", BirthDate: "1990-01-01"},
+			{PatientID: 101, FullName: "Child", BirthDate: "2015-01-01"},
+			{PatientID: 102, FullName: "OtherAdult", BirthDate: "1985-05-05"},
 		},
 	}}
-	got, err := ExpandAudienceByPhone(context.Background(), search, st, []int64{100})
+	got, err := ExpandAudienceByPhone(context.Background(), search, st, []int64{100}, now)
 	if err != nil {
 		t.Fatalf("check=3 expand_class=%t", err != nil)
-	}
-	if len(got) != 2 {
-		t.Fatalf("check=4 n=%d", len(got))
 	}
 	seen := map[int64]bool{}
 	for _, id := range got {
 		seen[id] = true
 	}
-	if !seen[100] || !seen[101] {
-		t.Fatalf("check=5 family_incomplete")
+	if !seen[100] || !seen[101] || seen[102] {
+		t.Fatalf("check=4 family_scope n=%d", len(got))
 	}
 }
 
-func TestRecipientsForPatientNotice_PhoneFamily(t *testing.T) {
+func TestRecipientsForPatientNotice_MinorPhoneFamily(t *testing.T) {
 	st, err := storage.New(":memory:")
 	if err != nil {
 		t.Fatalf("check=1 storage_class=%t", err != nil)
@@ -62,19 +60,33 @@ func TestRecipientsForPatientNotice_PhoneFamily(t *testing.T) {
 	if err := st.LinkVerified(7, 100, "79990000000", "Adult", now); err != nil {
 		t.Fatalf("check=2 link_class=%t", err != nil)
 	}
-	users, err := RecipientsForPatientNotice(st, 101, "79990000000")
+	users, err := RecipientsForPatientNotice(st, 101, "79990000000", true)
 	if err != nil {
 		t.Fatalf("check=3 recip_class=%t", err != nil)
 	}
 	if len(users) != 1 || users[0].UserID != 7 {
-		t.Fatalf("check=4 n=%d", len(users))
+		t.Fatalf("check=4 minor_n=%d", len(users))
 	}
-	ok, err := st.CanReceivePatientNotice(7, 101, "79990000000")
+	users, err = RecipientsForPatientNotice(st, 102, "79990000000", false)
+	if err != nil {
+		t.Fatalf("check=5 adult_recip_class=%t", err != nil)
+	}
+	if len(users) != 0 {
+		t.Fatalf("check=6 adult_phone_leak n=%d", len(users))
+	}
+	ok, err := st.CanReceivePatientNotice(7, 101, "79990000000", true)
 	if err != nil || !ok {
-		t.Fatalf("check=5 can_receive ok=%t err_class=%t", ok, err != nil)
+		t.Fatalf("check=7 can_receive_minor ok=%t err_class=%t", ok, err != nil)
 	}
-	ok, err = st.CanReceivePatientNotice(7, 101, "79991111111")
+	ok, err = st.CanReceivePatientNotice(7, 102, "79990000000", false)
 	if err != nil || ok {
-		t.Fatalf("check=6 other_phone ok=%t err_class=%t", ok, err != nil)
+		t.Fatalf("check=8 can_receive_adult ok=%t err_class=%t", ok, err != nil)
+	}
+}
+
+func TestFilterDisabledPatients_Priority(t *testing.T) {
+	got := FilterDisabledPatients([]int64{100, 101, 102}, []int64{101})
+	if len(got) != 2 || PatientNotificationsDisabled(101, []int64{101}) != true {
+		t.Fatalf("check=1 n=%d", len(got))
 	}
 }

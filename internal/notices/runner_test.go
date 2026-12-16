@@ -358,7 +358,7 @@ func TestOutboxRecheck_WaitsUntilPolicyReady(t *testing.T) {
 		t.Fatalf("disabled after snapshot must not send, sent=%d", send.n)
 	}
 	status, reason, _, err := st.OutboxLookup(70, 1)
-	if err != nil || status != "dropped" || reason != "not_allowed" {
+	if err != nil || status != "dropped" || reason != "notifications_disabled" {
 		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 	}
 }
@@ -424,7 +424,7 @@ func TestOutboxRecheck_NotificationsDisabledBlocksPending(t *testing.T) {
 		t.Fatalf("disabled patient must not receive pending notice, sent=%d", send.n)
 	}
 	status, reason, _, err := st.OutboxLookup(61, 1)
-	if err != nil || status != "dropped" || reason != "not_allowed" {
+	if err != nil || status != "dropped" || reason != "notifications_disabled" {
 		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 	}
 }

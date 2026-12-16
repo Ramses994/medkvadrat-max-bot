@@ -542,12 +542,16 @@ func (s *Storage) IsVerifiedOnPhone(userID int64, phone string) (bool, error) {
 	return n > 0, nil
 }
 
-// CanReceivePatientNotice is true when the user is linked to the patient card
-// or verified on the same contact phone (family EMR cards for bot notices only).
-func (s *Storage) CanReceivePatientNotice(userID, patientID int64, patientPhone string) (bool, error) {
+// CanReceivePatientNotice is true when the user is linked to the patient card.
+// Phone-verified users may receive notices only for confirmed-minor family cards —
+// never for other adults by shared contact alone.
+func (s *Storage) CanReceivePatientNotice(userID, patientID int64, patientPhone string, patientIsMinor bool) (bool, error) {
 	ok, err := s.IsLinked(userID, patientID)
 	if err != nil || ok {
 		return ok, err
+	}
+	if !patientIsMinor {
+		return false, nil
 	}
 	return s.IsVerifiedOnPhone(userID, patientPhone)
 }

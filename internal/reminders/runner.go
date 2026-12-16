@@ -75,10 +75,13 @@ func (r *Runner) Tick(ctx context.Context) {
 		}
 		base = ReminderAudience(linked, linkAllow, r.Allowlist)
 	}
-	targetPatients, err := ExpandAudienceByPhone(ctx, r.Gateway, r.Storage, base)
+	targetPatients, err := ExpandAudienceByPhone(ctx, r.Gateway, r.Storage, base, now)
 	if err != nil {
 		log.Printf("reminders: class=gateway_error op=ExpandAudienceByPhone")
 		return
+	}
+	if r.Policy != nil && r.Policy.Ready() {
+		targetPatients = FilterDisabledPatients(targetPatients, r.Policy.NotificationsDisabledIDs())
 	}
 	if len(targetPatients) == 0 {
 		return
@@ -116,7 +119,13 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 		return
 	}
 
-	users, err := RecipientsForPatientNotice(r.Storage, appt.PatientID, appt.PatientPhone)
+	if r.Policy != nil && r.Policy.Ready() && PatientNotificationsDisabled(appt.PatientID, r.Policy.NotificationsDisabledIDs()) {
+		log.Printf("skip planning=%d patient=%d reason=notifications_disabled", appt.PlanningID, appt.PatientID)
+		return
+	}
+
+	patientIsMinor := LookupConfirmedMinor(ctx, r.Gateway, appt.PatientPhone, appt.PatientID, now)
+	users, err := RecipientsForPatientNotice(r.Storage, appt.PatientID, appt.PatientPhone, patientIsMinor)
 	if err != nil {
 		log.Printf("reminders: class=storage_error op=RecipientsForPatientNotice patient_id=%d", appt.PatientID)
 		return
@@ -147,7 +156,11 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			if sent {
 				continue
 			}
-			linked, err := r.Storage.CanReceivePatientNotice(u.UserID, appt.PatientID, appt.PatientPhone)
+			if r.Policy != nil && r.Policy.Ready() && PatientNotificationsDisabled(appt.PatientID, r.Policy.NotificationsDisabledIDs()) {
+				log.Printf("skip planning=%d patient=%d reason=notifications_disabled", appt.PlanningID, appt.PatientID)
+				return
+			}
+			linked, err := r.Storage.CanReceivePatientNotice(u.UserID, appt.PatientID, appt.PatientPhone, patientIsMinor)
 			if err != nil {
 				log.Printf("reminders: class=storage_error op=CanReceive user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
 				continue

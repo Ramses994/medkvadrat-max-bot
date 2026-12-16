@@ -50,6 +50,11 @@ type deliverBody struct {
 	AllowedPatientIDs []int64 `json:"allowed_patient_ids"`
 }
 
+type bindingsBody struct {
+	Phone             string  `json:"phone"`
+	AllowedPatientIDs []int64 `json:"allowed_patient_ids"`
+}
+
 type envelope struct {
 	Success      bool           `json:"success"`
 	Error        string         `json:"error,omitempty"`
@@ -78,6 +83,13 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.deliver(w, r)
+	})
+	mux.HandleFunc("/internal/otp/bindings", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.bindings(w, r)
 	})
 	return mux
 }
@@ -118,6 +130,88 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
+}
+
+func groupLinksByUser(links []Link) (order []int64, byUser map[int64]*userBatch) {
+	order = make([]int64, 0, len(links))
+	byUser = map[int64]*userBatch{}
+	for _, link := range links {
+		if link.UserID <= 0 || link.PatientID <= 0 {
+			continue
+		}
+		b, ok := byUser[link.UserID]
+		if !ok {
+			b = &userBatch{userID: link.UserID}
+			byUser[link.UserID] = b
+			order = append(order, link.UserID)
+		}
+		dup := false
+		for _, id := range b.patientIDs {
+			if id == link.PatientID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			b.patientIDs = append(b.patientIDs, link.PatientID)
+		}
+	}
+	return order, byUser
+}
+
+type userBatch struct {
+	userID     int64
+	patientIDs []int64
+}
+
+func (s *Server) bindings(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxDeliverBodyBytes)
+	var body bindingsBody
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "VALIDATION", "Тело запроса слишком большое")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "Невалидный JSON")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "Лишние данные после JSON")
+		return
+	}
+	phone := strings.TrimSpace(body.Phone)
+	allowed := normalizeAllowedIDs(body.AllowedPatientIDs)
+	if phone == "" || len(allowed) == 0 {
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "phone и allowed_patient_ids обязательны")
+		return
+	}
+	links, err := s.Store.VerifiedLinksByPhone(phone, allowed)
+	if err != nil {
+		s.logf("otp bindings lookup failed class=storage_error")
+		writeErr(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		return
+	}
+	order, byUser := groupLinksByUser(links)
+	if len(order) == 0 {
+		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
+		return
+	}
+	out := make([]map[string]any, 0, len(order))
+	for _, uid := range order {
+		b := byUser[uid]
+		out = append(out, map[string]any{
+			"user_id":     b.userID,
+			"patient_ids": append([]int64(nil), b.patientIDs...),
+		})
+	}
+	writeOK(w, map[string]any{"bindings": out})
 }
 
 func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
@@ -182,43 +276,21 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 
 	sendCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	// Group patient cards by recipient user so a failed send does not wipe siblings.
-	type userBatch struct {
-		userID     int64
-		patientIDs []int64
-	}
-	order := make([]int64, 0, len(links))
-	byUser := map[int64]*userBatch{}
-	for _, link := range links {
-		if link.UserID <= 0 || link.PatientID <= 0 {
-			continue
-		}
-		b, ok := byUser[link.UserID]
-		if !ok {
-			b = &userBatch{userID: link.UserID}
-			byUser[link.UserID] = b
-			order = append(order, link.UserID)
-		}
-		dup := false
-		for _, id := range b.patientIDs {
-			if id == link.PatientID {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			b.patientIDs = append(b.patientIDs, link.PatientID)
-		}
-	}
+	// Group by recipient. Never merge cards of different user_id into one confirmation list.
+	order, byUser := groupLinksByUser(links)
 	if len(order) == 0 {
 		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
 		return
 	}
 
-	patientIDs := make([]int64, 0, len(links))
-	seenPatients := map[int64]struct{}{}
+	type delivery struct {
+		UserID     int64   `json:"user_id"`
+		PatientIDs []int64 `json:"patient_ids"`
+	}
+	deliveries := make([]delivery, 0, len(order))
 	var primaryUser int64
 	var primaryPatient int64
+	var primaryIDs []int64
 	failures := 0
 	for _, uid := range order {
 		b := byUser[uid]
@@ -228,19 +300,15 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 			failures++
 			continue
 		}
+		ids := append([]int64(nil), b.patientIDs...)
+		deliveries = append(deliveries, delivery{UserID: b.userID, PatientIDs: ids})
 		if primaryUser == 0 {
 			primaryUser = b.userID
 			primaryPatient = b.patientIDs[0]
-		}
-		for _, id := range b.patientIDs {
-			if _, ok := seenPatients[id]; ok {
-				continue
-			}
-			seenPatients[id] = struct{}{}
-			patientIDs = append(patientIDs, id)
+			primaryIDs = ids
 		}
 	}
-	if len(patientIDs) == 0 {
+	if len(deliveries) == 0 {
 		if failures > 0 {
 			writeErr(w, http.StatusBadGateway, "MAX_UNAVAILABLE", "MAX временно недоступен")
 			return
@@ -248,12 +316,15 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
 		return
 	}
-	s.logf("otp deliver sent user_id=%d patient_id=%d bindings=%d send_failures=%d", primaryUser, primaryPatient, len(patientIDs), failures)
+	// Top-level patient_ids stay scoped to one recipient (primary). Other recipients are
+	// listed only under deliveries — API must issue independent codes per user_id.
+	s.logf("otp deliver sent user_id=%d patient_id=%d recipients=%d send_failures=%d", primaryUser, primaryPatient, len(deliveries), failures)
 	writeOK(w, map[string]any{
 		"delivered":   true,
 		"patient_id":  primaryPatient,
-		"patient_ids": patientIDs,
+		"patient_ids": primaryIDs,
 		"user_id":     primaryUser,
+		"deliveries":  deliveries,
 	})
 }
 

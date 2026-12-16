@@ -259,6 +259,10 @@ func (s *scriptConsent) BookingByPlanningID(context.Context, int64) (gateway.Boo
 	return gateway.BookingSnapshot{NewBooking: gateway.NewBooking{DueReminder: rows[0]}}, nil
 }
 
+func (s *scriptConsent) SearchByPhone(context.Context, string) ([]gateway.Patient, error) {
+	return nil, nil
+}
+
 func TestConsentScreen_OnlyWhenMissingAndAcceptIsOnce(t *testing.T) {
 	gw := &fakeGW{patients: []gateway.Patient{{PatientID: 100, FullName: "Иванов Иван", BirthDate: "1985-01-01"}}}
 	h, _ := testHandler(t, []int64{100}, gw)

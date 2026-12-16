@@ -81,11 +81,14 @@ func (r *Runner) Tick(ctx context.Context) {
 	} else {
 		base = reminders.BookingAudience(linked, r.linkAllow(linked), r.ReminderAllow)
 	}
-	targets, err := reminders.ExpandAudienceByPhone(ctx, r.Gateway, r.Storage, base)
+	targets, err := reminders.ExpandAudienceByPhone(ctx, r.Gateway, r.Storage, base, now)
 	if err != nil {
 		log.Printf("booking notice: class=gateway_error op=ExpandAudienceByPhone")
 		r.flushOutbox(ctx, now)
 		return
+	}
+	if r.Policy != nil && r.Policy.Ready() {
+		targets = reminders.FilterDisabledPatients(targets, r.Policy.NotificationsDisabledIDs())
 	}
 	if len(targets) == 0 {
 		r.flushOutbox(ctx, now)
@@ -123,11 +126,16 @@ func (r *Runner) Tick(ctx context.Context) {
 		}
 		var items []storage.OutboxItem
 		for _, row := range page.Items {
+			if r.Policy != nil && r.Policy.Ready() && reminders.PatientNotificationsDisabled(row.PatientID, r.Policy.NotificationsDisabledIDs()) {
+				log.Printf("booking notice skipped planning=%d patient=%d reason=notifications_disabled", row.PlanningID, row.PatientID)
+				continue
+			}
 			if sf.ExcludedID(row.Service, row.ServiceID) {
 				log.Printf("booking notice skipped planning=%d patient=%d reason=excluded_service", row.PlanningID, row.PatientID)
 				continue
 			}
-			users, err := reminders.RecipientsForPatientNotice(r.Storage, row.PatientID, row.PatientPhone)
+			patientIsMinor := reminders.LookupConfirmedMinor(ctx, r.Gateway, row.PatientPhone, row.PatientID, now)
+			users, err := reminders.RecipientsForPatientNotice(r.Storage, row.PatientID, row.PatientPhone, patientIsMinor)
 			if err != nil || len(users) == 0 {
 				continue
 			}
@@ -234,14 +242,18 @@ func (r *Runner) failAttempt(it *storage.OutboxItem, now time.Time) {
 	_ = r.Storage.MarkOutboxRetry(it.PlanningID, it.UserID, n, now.Add(backoff(n)))
 }
 
-func (r *Runner) canReceive(userID, patientID int64, patientPhone string) (bool, error) {
+func (r *Runner) canReceive(ctx context.Context, userID, patientID int64, patientPhone string, now time.Time) (bool, error) {
 	if r.Linked != nil {
 		return r.Linked(userID, patientID)
 	}
-	return r.Storage.CanReceivePatientNotice(userID, patientID, patientPhone)
+	minor := reminders.LookupConfirmedMinor(ctx, r.Gateway, patientPhone, patientID, now)
+	return r.Storage.CanReceivePatientNotice(userID, patientID, patientPhone, minor)
 }
 
 func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now time.Time, loc *time.Location) (reason string, retry bool, patientName string) {
+	if r.Policy != nil && r.Policy.Ready() && reminders.PatientNotificationsDisabled(it.PatientID, r.Policy.NotificationsDisabledIDs()) {
+		return "notifications_disabled", false, ""
+	}
 	live, err := r.Gateway.BookingByPlanningID(ctx, it.PlanningID)
 	if err != nil {
 		var ge *gateway.Error
@@ -251,7 +263,10 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 		log.Printf("booking notice: class=gateway_error op=BookingByPlanningID planning_id=%d patient_id=%d user_id=%d", it.PlanningID, it.PatientID, it.UserID)
 		return "", true, ""
 	}
-	ok, err := r.canReceive(it.UserID, it.PatientID, live.PatientPhone)
+	if r.Policy != nil && r.Policy.Ready() && reminders.PatientNotificationsDisabled(it.PatientID, r.Policy.NotificationsDisabledIDs()) {
+		return "notifications_disabled", false, ""
+	}
+	ok, err := r.canReceive(ctx, it.UserID, it.PatientID, live.PatientPhone, now)
 	if err != nil {
 		log.Printf("booking notice: class=storage_error op=CanReceive planning_id=%d user_id=%d", it.PlanningID, it.UserID)
 		return "", true, ""
@@ -293,8 +308,12 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 }
 
 // noticeAudienceOK allows the booking patient when it is on the allowlists,
-// or when the recipient's own linked card is allowlisted (phone-family notices).
+// or when the recipient's own linked card is allowlisted (phone-family minor notices).
+// notifications_disabled on the booking card always wins over another card's allow.
 func (r *Runner) noticeAudienceOK(userID, patientID int64) bool {
+	if r.Policy != nil && r.Policy.Ready() && reminders.PatientNotificationsDisabled(patientID, r.Policy.NotificationsDisabledIDs()) {
+		return false
+	}
 	if r.Policy != nil {
 		if len(r.Policy.AudienceForBookings([]int64{patientID})) > 0 {
 			return true
