@@ -360,6 +360,9 @@ func TestProcessOne_NotificationsDisabledAppearsDuringLiveSearch(t *testing.T) {
 	}
 
 	var disabled atomic.Bool
+	var bookingSeen atomic.Bool
+	var searchBeforeBooking atomic.Int32
+	var searchAfterBooking atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if disabled.Load() {
 			_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[6789],"reminder_allowlist":[6789],"notifications_disabled":[6789],"revoked_patients":[]}}`))
@@ -385,9 +388,19 @@ func TestProcessOne_NotificationsDisabledAppearsDuringLiveSearch(t *testing.T) {
 		byPhone: map[string][]gateway.Patient{
 			"79991234567": {{PatientID: 6789, BirthDate: "1990-01-01"}},
 		},
-		onSearch: func(string) {
+		onBooking: func(_ int64, live gateway.DueReminder) gateway.DueReminder {
+			// Flip policy only after live booking fetch — not on audience-expand SearchByPhone.
 			disabled.Store(true)
 			mgr.SyncOnce(context.Background())
+			bookingSeen.Store(true)
+			return live
+		},
+		onSearch: func(string) {
+			if bookingSeen.Load() {
+				searchAfterBooking.Add(1)
+				return
+			}
+			searchBeforeBooking.Add(1)
 		},
 	}
 	msg := &fakeMessenger{}
@@ -397,10 +410,21 @@ func TestProcessOne_NotificationsDisabledAppearsDuringLiveSearch(t *testing.T) {
 		Now: func() time.Time { return msk(2026, time.June, 21, 10, 30) },
 	}
 	r.Tick(context.Background())
+
+	if gw.bookingCalls < 1 || !bookingSeen.Load() {
+		t.Fatalf("check=4 live_booking booking_n=%d seen=%t", gw.bookingCalls, bookingSeen.Load())
+	}
+	if searchBeforeBooking.Load() < 1 || searchAfterBooking.Load() < 1 {
+		t.Fatalf("check=5 search_order before=%d after=%d", searchBeforeBooking.Load(), searchAfterBooking.Load())
+	}
 	if len(msg.sent) != 0 {
-		t.Fatalf("check=4 disabled_during_search sent_n=%d", len(msg.sent))
+		t.Fatalf("check=6 no_send sent_n=%d", len(msg.sent))
+	}
+	marked, markErr := store.WasReminderSent(66, "d3", 7)
+	if markErr != nil || marked {
+		t.Fatalf("check=7 no_mark marked=%t err_class=%t", marked, markErr != nil)
 	}
 	if !PatientNotificationsDisabled(6789, mgr.NotificationsDisabledIDs()) {
-		t.Fatal("check=5 policy_not_updated")
+		t.Fatal("check=8 policy_not_updated")
 	}
 }
