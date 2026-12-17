@@ -66,10 +66,13 @@ func TestHelpCommand_BeforeAndAfterLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	help := msg.messages[0]
-	for _, need := range []string{"Мои анализы", "/help", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "отправьте контакт", "году рождения"} {
+	for _, need := range []string{"/help", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "отправьте контакт", "году рождения", "записи"} {
 		if !strings.Contains(help, need) {
 			t.Fatalf("help missing %q in %q", need, help)
 		}
+	}
+	if strings.Contains(help, "Мои анализы") {
+		t.Fatal("help must not advertise lab results")
 	}
 	if !helpKeyboardPresent(msg) {
 		t.Fatalf("/help must include ПОМОЩЬ button: keyboards=%v", msg.keyboards)
@@ -94,7 +97,7 @@ func TestHelpCommand_BeforeAndAfterLink(t *testing.T) {
 	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "ПОМОЩЬ")); err != nil {
 		t.Fatal(err)
 	}
-	if len(msg.messages) != 1 || !strings.Contains(msg.messages[0], "Мои анализы") {
+	if len(msg.messages) != 1 || !strings.Contains(msg.messages[0], "записи") || strings.Contains(msg.messages[0], "Мои анализы") {
 		t.Fatalf("uppercase help=%v", msg.messages)
 	}
 }

@@ -315,46 +315,43 @@ func TestAuthentication_EmptyAllowlistDeniesLink(t *testing.T) {
 	}
 }
 
-func TestLabPanels_LinkedOutsideAllowlistBlocked(t *testing.T) {
-	gw := &fakeGW{labPanels: []gateway.LabPanel{{PanelName: "CBC", TestsCount: 3}}}
-	h, st := testHandler(t, []int64{100}, gw)
-	if err := st.LinkVerified(55, 999, "79990000000", "Cached Name", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	link, err := st.GetByUserID(55)
-	if err != nil || link == nil {
-		t.Fatal(err)
-	}
+func TestAskWhichAdult_HidesMinorAmongThreeCards(t *testing.T) {
+	gw := &fakeGW{patients: []gateway.Patient{
+		{PatientID: 10, FullName: "Adult A", BirthDate: "2000-01-01"},
+		{PatientID: 20, FullName: "Adult B", BirthDate: "1981-01-01"},
+		{PatientID: 30, FullName: "Minor C", BirthDate: "2015-01-01"},
+	}}
+	h, _ := testHandler(t, []int64{10, 20, 30}, gw)
 	fm := h.max.(*fakeMax)
-
-	err = h.sendLabPanels(context.Background(), 1, link)
-	if err != nil {
+	if err := h.handleAuthentication(context.Background(), 1, 42, "+79991112233"); err != nil {
 		t.Fatal(err)
 	}
-	if gw.labCalls != 0 {
-		t.Fatalf("GetLabPanels called %d times", gw.labCalls)
+	if len(fm.messages) != 1 {
+		t.Fatalf("messages_n=%d", len(fm.messages))
 	}
-	if len(fm.messages) != 1 || !strings.Contains(fm.messages[0], botTestModeText) {
-		t.Fatalf("messages=%v", fm.messages)
+	list := fm.messages[0]
+	if !strings.Contains(list, "Adult A") || !strings.Contains(list, "Adult B") {
+		t.Fatal("adults_missing")
+	}
+	if strings.Contains(list, "Minor C") || strings.Contains(list, "2015") {
+		t.Fatal("minor_must_stay_hidden")
 	}
 }
 
-func TestLabPanels_AllowedPatientGetsLabs(t *testing.T) {
-	gw := &fakeGW{patients: []gateway.Patient{{PatientID: 100, FullName: "Allowed", BirthDate: "1985-01-01"}}, labPanels: []gateway.LabPanel{{PanelName: "CBC", TestsCount: 1, ReadyAt: "2026-01-01"}}}
+func TestAuthenticated_LabRequestDoesNotFetchPanels(t *testing.T) {
+	gw := &fakeGW{patients: []gateway.Patient{{PatientID: 100, FullName: "Allowed", BirthDate: "1985-01-01"}}, labPanels: []gateway.LabPanel{{PanelName: "CBC", TestsCount: 1}}}
 	h, st := testHandler(t, []int64{100}, gw)
 	if err := st.LinkVerified(55, 100, "79990000000", "Allowed", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	link, _ := st.GetByUserID(55)
 	fm := h.max.(*fakeMax)
-
-	if err := h.sendLabPanels(context.Background(), 1, link); err != nil {
+	if err := h.OnMessageCreated(context.Background(), textUpdate(55, "Мои анализы")); err != nil {
 		t.Fatal(err)
 	}
-	if gw.labCalls != 1 {
-		t.Fatal("expected lab fetch")
+	if gw.labCalls != 0 {
+		t.Fatalf("lab_fetch_n=%d", gw.labCalls)
 	}
-	if len(fm.messages) != 1 || !strings.Contains(fm.messages[0], "анализ") {
-		t.Fatalf("messages=%v", fm.messages)
+	if len(fm.messages) != 1 || !strings.Contains(fm.messages[0], "расписание") || strings.Contains(fm.messages[0], "🔬") {
+		t.Fatalf("messages_n=%d", len(fm.messages))
 	}
 }
