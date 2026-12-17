@@ -272,6 +272,16 @@ func (s *Storage) Close() error {
 // Policy when several confirmed MAX accounts share a phone: ORDER BY verified_at DESC, user_id DESC
 // (stable tie-breaker on equal verified_at). Returns nil, nil if none match.
 func (s *Storage) VerifiedByPhone(phone string, allowedPatientIDs []int64) (*UserLink, error) {
+	links, err := s.VerifiedLinksByPhone(phone, allowedPatientIDs)
+	if err != nil || len(links) == 0 {
+		return nil, err
+	}
+	return &links[0], nil
+}
+
+// VerifiedLinksByPhone returns every confirmed link for phone whose patient_id is in allowed,
+// newest first (verified_at DESC, user_id DESC). Empty slice when none match.
+func (s *Storage) VerifiedLinksByPhone(phone string, allowedPatientIDs []int64) ([]UserLink, error) {
 	phone = strings.TrimSpace(phone)
 	if phone == "" || len(allowedPatientIDs) == 0 {
 		return nil, nil
@@ -303,23 +313,26 @@ func (s *Storage) VerifiedByPhone(phone string, allowedPatientIDs []int64) (*Use
 		FROM user_links
 		WHERE phone = ? AND patient_id > 0 AND verified_at IS NOT NULL AND verified_at != ''
 		  AND patient_id IN (` + strings.Join(placeholders, ",") + `)
-		ORDER BY verified_at DESC, user_id DESC
-		LIMIT 1`
-	row := s.db.QueryRow(q, args...)
-
-	var u UserLink
-	var verified sql.NullString
-	err := row.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+		ORDER BY verified_at DESC, user_id DESC`
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
-	if verified.Valid {
-		u.VerifiedAt = verified.String
+	defer rows.Close()
+
+	var out []UserLink
+	for rows.Next() {
+		var u UserLink
+		var verified sql.NullString
+		if err := rows.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified); err != nil {
+			return nil, err
+		}
+		if verified.Valid {
+			u.VerifiedAt = verified.String
+		}
+		out = append(out, u)
 	}
-	return &u, nil
+	return out, rows.Err()
 }
 
 // GetByUserID — вернёт nil, nil если связки нет (важно: не ошибка).
@@ -479,6 +492,68 @@ func (s *Storage) UsersByPatientID(patientID int64) ([]UserLink, error) {
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// VerifiedUsersByPhone returns every confirmed MAX binding for the phone (any patient_id).
+// Used for bot notices/reminders across EMR cards that share a contact number — not for LK OTP ACL.
+func (s *Storage) VerifiedUsersByPhone(phone string) ([]UserLink, error) {
+	phone = strings.TrimSpace(phone)
+	if phone == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT user_id, patient_id, phone, full_name, created_at, bound_at_ns, verified_at
+		FROM user_links
+		WHERE phone = ? AND patient_id > 0 AND verified_at IS NOT NULL AND verified_at != ''
+		ORDER BY verified_at DESC, user_id DESC`, phone)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserLink
+	for rows.Next() {
+		var u UserLink
+		var verified sql.NullString
+		if err := rows.Scan(&u.UserID, &u.PatientID, &u.Phone, &u.FullName, &u.CreatedAt, &u.BoundAtNS, &verified); err != nil {
+			return nil, err
+		}
+		if verified.Valid {
+			u.VerifiedAt = verified.String
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// IsVerifiedOnPhone reports whether the MAX user has a confirmed binding on this phone.
+func (s *Storage) IsVerifiedOnPhone(userID int64, phone string) (bool, error) {
+	phone = strings.TrimSpace(phone)
+	if userID <= 0 || phone == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRow(`
+		SELECT COUNT(1) FROM user_links
+		WHERE user_id = ? AND phone = ? AND patient_id > 0
+		  AND verified_at IS NOT NULL AND verified_at != ''`, userID, phone).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// CanReceivePatientNotice is true when the user is linked to the patient card.
+// Phone-verified users may receive notices only for confirmed-minor family cards —
+// never for other adults by shared contact alone.
+func (s *Storage) CanReceivePatientNotice(userID, patientID int64, patientPhone string, patientIsMinor bool) (bool, error) {
+	ok, err := s.IsLinked(userID, patientID)
+	if err != nil || ok {
+		return ok, err
+	}
+	if !patientIsMinor {
+		return false, nil
+	}
+	return s.IsVerifiedOnPhone(userID, patientPhone)
 }
 
 // DistinctPatientIDs returns all patient_id values from user_links.

@@ -3,10 +3,14 @@ package reminders
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
 
@@ -18,6 +22,8 @@ type fakeDueGateway struct {
 	bookingCalls int
 	lastPatients []int64
 	onBooking    func(id int64, row gateway.DueReminder) gateway.DueReminder
+	byPhone      map[string][]gateway.Patient
+	onSearch     func(phone string)
 }
 
 func (f *fakeDueGateway) DueReminders(ctx context.Context, from, to time.Time, patientIDs []int64) ([]gateway.DueReminder, error) {
@@ -43,6 +49,16 @@ func (f *fakeDueGateway) BookingByPlanningID(_ context.Context, planningID int64
 		}
 	}
 	return gateway.BookingSnapshot{}, errors.New("booking missing")
+}
+
+func (f *fakeDueGateway) SearchByPhone(_ context.Context, phone string) ([]gateway.Patient, error) {
+	if f.onSearch != nil {
+		f.onSearch(phone)
+	}
+	if f.byPhone == nil {
+		return nil, nil
+	}
+	return f.byPhone[phone], nil
 }
 
 type fakeMessenger struct {
@@ -290,6 +306,125 @@ func TestRunner_SecondRecipientSeesTheRevokeAfterTheFirstSendFails(t *testing.T)
 	r.Tick(context.Background())
 	marked, err := store.WasReminderSent(11, "d1", 1)
 	if err != nil || marked || len(msg.sent) != 0 || gw.bookingCalls < 2 {
-		t.Fatalf("sent=%v marked=%v bookings=%d err=%v", msg.sent, marked, gw.bookingCalls, err)
+		t.Fatalf("check=1 sent_n=%d marked=%t bookings=%d err_class=%t", len(msg.sent), marked, gw.bookingCalls, err != nil)
+	}
+}
+
+func TestProcessOne_LiveRecipientRecheckBlocksStalePhoneFamily(t *testing.T) {
+	store, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer store.Close()
+	// Parent linked to own adult card; minor sibling is phone-family only.
+	if err := store.LinkVerified(7, 100, "79990000000", "Parent", time.Now()); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	one := 1
+	row := gateway.DueReminder{
+		PlanningID: 44, PatientID: 101, PatientPhone: "79990000000",
+		MessengerNotify: &one, BotConsentService: "active",
+		Service: "Терапия", DateConsultation: "2026-06-24 10:30", ApptVersion: "v1",
+	}
+	gw := &fakeDueGateway{
+		rows: []gateway.DueReminder{row},
+		byPhone: map[string][]gateway.Patient{
+			"79990000000": {{PatientID: 101, BirthDate: "2015-01-01"}},
+		},
+		onBooking: func(_ int64, live gateway.DueReminder) gateway.DueReminder {
+			// Fresh booking phone no longer matches the parent's verified phone.
+			live.PatientPhone = "79991111111"
+			return live
+		},
+	}
+	msg := &fakeMessenger{}
+	r := &Runner{
+		Gateway: gw, Storage: store, Messenger: msg,
+		LinkAllowAll: true, Allowlist: []int64{100, 101},
+		Now: func() time.Time { return msk(2026, time.June, 21, 10, 30) },
+	}
+	r.Tick(context.Background())
+	if len(msg.sent) != 0 {
+		t.Fatalf("check=3 live_recheck_must_block sent_n=%d", len(msg.sent))
+	}
+}
+
+func TestProcessOne_NotificationsDisabledAppearsDuringLiveSearch(t *testing.T) {
+	store, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer store.Close()
+	if err := store.LinkVerified(7, 6789, "79991234567", "A", time.Now()); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+
+	var disabled atomic.Bool
+	var bookingSeen atomic.Bool
+	var searchBeforeBooking atomic.Int32
+	var searchAfterBooking atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if disabled.Load() {
+			_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[6789],"reminder_allowlist":[6789],"notifications_disabled":[6789],"revoked_patients":[]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[6789],"reminder_allowlist":[6789],"notifications_disabled":[],"revoked_patients":[]}}`))
+	}))
+	defer srv.Close()
+	mgr := policy.NewManager(gateway.New(srv.URL, "t"), store, []int64{6789}, []int64{6789}, false)
+	mgr.SyncOnce(context.Background())
+	if !mgr.Ready() || len(mgr.NotificationsDisabledIDs()) != 0 {
+		t.Fatalf("check=3 ready=%t disabled_n=%d", mgr.Ready(), len(mgr.NotificationsDisabledIDs()))
+	}
+
+	one := 1
+	row := gateway.DueReminder{
+		PlanningID: 66, PatientID: 6789, PatientPhone: "79991234567",
+		MessengerNotify: &one, BotConsentService: "active",
+		Service: "Терапия", DateConsultation: "2026-06-24 10:30", ApptVersion: "v1",
+	}
+	gw := &fakeDueGateway{
+		rows: []gateway.DueReminder{row},
+		byPhone: map[string][]gateway.Patient{
+			"79991234567": {{PatientID: 6789, BirthDate: "1990-01-01"}},
+		},
+		onBooking: func(_ int64, live gateway.DueReminder) gateway.DueReminder {
+			// Flip policy only after live booking fetch — not on audience-expand SearchByPhone.
+			disabled.Store(true)
+			mgr.SyncOnce(context.Background())
+			bookingSeen.Store(true)
+			return live
+		},
+		onSearch: func(string) {
+			if bookingSeen.Load() {
+				searchAfterBooking.Add(1)
+				return
+			}
+			searchBeforeBooking.Add(1)
+		},
+	}
+	msg := &fakeMessenger{}
+	r := &Runner{
+		Gateway: gw, Storage: store, Messenger: msg, Policy: mgr,
+		LinkAllowlist: []int64{6789}, Allowlist: []int64{6789},
+		Now: func() time.Time { return msk(2026, time.June, 21, 10, 30) },
+	}
+	r.Tick(context.Background())
+
+	if gw.bookingCalls < 1 || !bookingSeen.Load() {
+		t.Fatalf("check=4 live_booking booking_n=%d seen=%t", gw.bookingCalls, bookingSeen.Load())
+	}
+	if searchBeforeBooking.Load() < 1 || searchAfterBooking.Load() < 1 {
+		t.Fatalf("check=5 search_order before=%d after=%d", searchBeforeBooking.Load(), searchAfterBooking.Load())
+	}
+	if len(msg.sent) != 0 {
+		t.Fatalf("check=6 no_send sent_n=%d", len(msg.sent))
+	}
+	marked, markErr := store.WasReminderSent(66, "d3", 7)
+	if markErr != nil || marked {
+		t.Fatalf("check=7 no_mark marked=%t err_class=%t", marked, markErr != nil)
+	}
+	if !PatientNotificationsDisabled(6789, mgr.NotificationsDisabledIDs()) {
+		t.Fatal("check=8 policy_not_updated")
 	}
 }

@@ -154,7 +154,7 @@ func TestTick_NotificationsDisabledRespectedWhenReady(t *testing.T) {
 		t.Fatalf("disabled card must not send, n=%d", send.n)
 	}
 	status, reason, _, err := st.OutboxLookup(11, 1)
-	if err != nil || status != "dropped" || reason != "not_allowed" {
+	if err != nil || status != "dropped" || reason != "notifications_disabled" {
 		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 	}
 }

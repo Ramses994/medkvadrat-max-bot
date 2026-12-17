@@ -158,12 +158,16 @@ func main() {
 // linkStore adapts storage.Storage to internalapi.LinkStore.
 type linkStore struct{ s *storage.Storage }
 
-func (l linkStore) VerifiedByPhone(phone string, allowed []int64) (*internalapi.Link, error) {
-	u, err := l.s.VerifiedByPhone(phone, allowed)
-	if err != nil || u == nil {
+func (l linkStore) VerifiedLinksByPhone(phone string, allowed []int64) ([]internalapi.Link, error) {
+	rows, err := l.s.VerifiedLinksByPhone(phone, allowed)
+	if err != nil {
 		return nil, err
 	}
-	return &internalapi.Link{UserID: u.UserID, PatientID: u.PatientID, Phone: u.Phone}, nil
+	out := make([]internalapi.Link, 0, len(rows))
+	for _, u := range rows {
+		out = append(out, internalapi.Link{UserID: u.UserID, PatientID: u.PatientID, Phone: u.Phone})
+	}
+	return out, nil
 }
 
 type textSender struct{ c *maxclient.Client }

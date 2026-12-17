@@ -68,8 +68,12 @@ func TestContact_OwnContactLinksAndOtherIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	link, err := st.GetByUserID(42)
-	if err != nil || !link.Verified() || link.PatientID != 100 {
-		t.Fatalf("link=%+v err=%v", link, err)
+	if err != nil || link == nil || !link.Verified() || link.PatientID != 100 {
+		pid := int64(0)
+		if link != nil {
+			pid = link.PatientID
+		}
+		t.Fatalf("check=1 verified=%t patient=%d err_class=%t", link != nil && link.Verified(), pid, err != nil)
 	}
 	if strings.Contains(logs.String(), "79991112233") || strings.Contains(logs.String(), "Иванов") {
 		t.Fatalf("log leaked %s", logs.String())
@@ -257,6 +261,10 @@ func (s *scriptConsent) BookingByPlanningID(context.Context, int64) (gateway.Boo
 		return gateway.BookingSnapshot{}, err
 	}
 	return gateway.BookingSnapshot{NewBooking: gateway.NewBooking{DueReminder: rows[0]}}, nil
+}
+
+func (s *scriptConsent) SearchByPhone(context.Context, string) ([]gateway.Patient, error) {
+	return nil, nil
 }
 
 func TestConsentScreen_OnlyWhenMissingAndAcceptIsOnce(t *testing.T) {

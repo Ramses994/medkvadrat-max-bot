@@ -23,9 +23,9 @@ type Messenger interface {
 
 // LinkStore looks up confirmed MAX bindings by phone within an allowlist of patients.
 type LinkStore interface {
-	// VerifiedByPhone returns the newest confirmed link for phone whose patient_id is in allowed.
-	// Tie-break: verified_at DESC, user_id DESC.
-	VerifiedByPhone(phone string, allowedPatientIDs []int64) (*Link, error)
+	// VerifiedLinksByPhone returns every confirmed link for phone whose patient_id is in allowed.
+	// Order: verified_at DESC, user_id DESC.
+	VerifiedLinksByPhone(phone string, allowedPatientIDs []int64) ([]Link, error)
 }
 
 // Link is the subset of a verified user_links row needed for OTP delivery.
@@ -47,6 +47,12 @@ type deliverBody struct {
 	Phone             string  `json:"phone"`
 	Code              string  `json:"code"`
 	TTLSeconds        int     `json:"ttl_seconds"`
+	UserID            int64   `json:"user_id"`
+	AllowedPatientIDs []int64 `json:"allowed_patient_ids"`
+}
+
+type bindingsBody struct {
+	Phone             string  `json:"phone"`
 	AllowedPatientIDs []int64 `json:"allowed_patient_ids"`
 }
 
@@ -78,6 +84,13 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.deliver(w, r)
+	})
+	mux.HandleFunc("/internal/otp/bindings", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.bindings(w, r)
 	})
 	return mux
 }
@@ -120,6 +133,88 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte("ok"))
 }
 
+func groupLinksByUser(links []Link) (order []int64, byUser map[int64]*userBatch) {
+	order = make([]int64, 0, len(links))
+	byUser = map[int64]*userBatch{}
+	for _, link := range links {
+		if link.UserID <= 0 || link.PatientID <= 0 {
+			continue
+		}
+		b, ok := byUser[link.UserID]
+		if !ok {
+			b = &userBatch{userID: link.UserID}
+			byUser[link.UserID] = b
+			order = append(order, link.UserID)
+		}
+		dup := false
+		for _, id := range b.patientIDs {
+			if id == link.PatientID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			b.patientIDs = append(b.patientIDs, link.PatientID)
+		}
+	}
+	return order, byUser
+}
+
+type userBatch struct {
+	userID     int64
+	patientIDs []int64
+}
+
+func (s *Server) bindings(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxDeliverBodyBytes)
+	var body bindingsBody
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "VALIDATION", "Тело запроса слишком большое")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "Невалидный JSON")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "Лишние данные после JSON")
+		return
+	}
+	phone := strings.TrimSpace(body.Phone)
+	allowed := normalizeAllowedIDs(body.AllowedPatientIDs)
+	if phone == "" || len(allowed) == 0 {
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "phone и allowed_patient_ids обязательны")
+		return
+	}
+	links, err := s.Store.VerifiedLinksByPhone(phone, allowed)
+	if err != nil {
+		s.logf("otp bindings lookup failed class=storage_error")
+		writeErr(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
+		return
+	}
+	order, byUser := groupLinksByUser(links)
+	if len(order) == 0 {
+		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
+		return
+	}
+	out := make([]map[string]any, 0, len(order))
+	for _, uid := range order {
+		b := byUser[uid]
+		out = append(out, map[string]any{
+			"user_id":     b.userID,
+			"patient_ids": append([]int64(nil), b.patientIDs...),
+		})
+	}
+	writeOK(w, map[string]any{"bindings": out})
+}
+
 func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 	if !s.authorized(r) {
 		writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "Unauthorized")
@@ -150,6 +245,10 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "VALIDATION", "phone и code обязательны")
 		return
 	}
+	if body.UserID <= 0 {
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "user_id обязателен")
+		return
+	}
 	allowed := normalizeAllowedIDs(body.AllowedPatientIDs)
 	if len(allowed) == 0 {
 		writeErr(w, http.StatusBadRequest, "VALIDATION", "allowed_patient_ids обязателен")
@@ -160,13 +259,26 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 		ttl = 300
 	}
 
-	link, err := s.Store.VerifiedByPhone(phone, allowed)
+	links, err := s.Store.VerifiedLinksByPhone(phone, allowed)
 	if err != nil {
 		s.logf("otp deliver lookup failed class=storage_error")
 		writeErr(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}
-	if link == nil || link.UserID <= 0 {
+	// Target user_id + confirmed binding + allowlisted cards — never deliver for a sibling user.
+	var patientIDs []int64
+	seen := map[int64]struct{}{}
+	for _, link := range links {
+		if link.UserID != body.UserID || link.PatientID <= 0 {
+			continue
+		}
+		if _, ok := seen[link.PatientID]; ok {
+			continue
+		}
+		seen[link.PatientID] = struct{}{}
+		patientIDs = append(patientIDs, link.PatientID)
+	}
+	if len(patientIDs) == 0 {
 		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
 		return
 	}
@@ -182,17 +294,18 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 
 	sendCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	if err := s.Messenger.SendToUser(sendCtx, link.UserID, text); err != nil {
+	if err := s.Messenger.SendToUser(sendCtx, body.UserID, text); err != nil {
 		kind, status := classifySendError(err)
-		s.logf("otp deliver send failed class=%s status=%d user_id=%d patient_id=%d", kind, status, link.UserID, link.PatientID)
+		s.logf("otp deliver send failed class=%s status=%d user_id=%d patient_id=%d", kind, status, body.UserID, patientIDs[0])
 		writeErr(w, http.StatusBadGateway, "MAX_UNAVAILABLE", "MAX временно недоступен")
 		return
 	}
-	s.logf("otp deliver sent user_id=%d patient_id=%d", link.UserID, link.PatientID)
+	s.logf("otp deliver sent user_id=%d patient_id=%d bindings=%d", body.UserID, patientIDs[0], len(patientIDs))
 	writeOK(w, map[string]any{
-		"delivered":  true,
-		"patient_id": link.PatientID,
-		"user_id":    link.UserID,
+		"delivered":   true,
+		"patient_id":  patientIDs[0],
+		"patient_ids": patientIDs,
+		"user_id":     body.UserID,
 	})
 }
 

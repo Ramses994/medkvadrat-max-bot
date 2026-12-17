@@ -25,6 +25,7 @@ type Messenger interface {
 type DueGateway interface {
 	DueReminders(ctx context.Context, from, to time.Time, patientIDs []int64) ([]gateway.DueReminder, error)
 	BookingByPlanningID(ctx context.Context, planningID int64) (gateway.BookingSnapshot, error)
+	SearchByPhone(ctx context.Context, phone string) ([]gateway.Patient, error)
 }
 
 type Runner struct {
@@ -64,15 +65,23 @@ func (r *Runner) Tick(ctx context.Context) {
 		log.Printf("reminders: class=storage_error op=DistinctPatientIDs")
 		return
 	}
-	var targetPatients []int64
+	var base []int64
 	if r.Policy != nil {
-		targetPatients = r.Policy.AudienceForReminders(linked)
+		base = r.Policy.AudienceForReminders(linked)
 	} else {
 		linkAllow := r.LinkAllowlist
 		if r.LinkAllowAll {
 			linkAllow = linked
 		}
-		targetPatients = ReminderAudience(linked, linkAllow, r.Allowlist)
+		base = ReminderAudience(linked, linkAllow, r.Allowlist)
+	}
+	targetPatients, err := ExpandAudienceByPhone(ctx, r.Gateway, r.Storage, base, now)
+	if err != nil {
+		log.Printf("reminders: class=gateway_error op=ExpandAudienceByPhone")
+		return
+	}
+	if r.Policy != nil && r.Policy.Ready() {
+		targetPatients = FilterDisabledPatients(targetPatients, r.Policy.NotificationsDisabledIDs())
 	}
 	if len(targetPatients) == 0 {
 		return
@@ -110,9 +119,15 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 		return
 	}
 
-	users, err := r.Storage.UsersByPatientID(appt.PatientID)
+	if r.Policy != nil && r.Policy.Ready() && PatientNotificationsDisabled(appt.PatientID, r.Policy.NotificationsDisabledIDs()) {
+		log.Printf("skip planning=%d patient=%d reason=notifications_disabled", appt.PlanningID, appt.PatientID)
+		return
+	}
+
+	patientIsMinor := LookupConfirmedMinor(ctx, r.Gateway, appt.PatientPhone, appt.PatientID, now)
+	users, err := RecipientsForPatientNotice(r.Storage, appt.PatientID, appt.PatientPhone, patientIsMinor)
 	if err != nil {
-		log.Printf("reminders: class=storage_error op=UsersByPatientID patient_id=%d", appt.PatientID)
+		log.Printf("reminders: class=storage_error op=RecipientsForPatientNotice patient_id=%d", appt.PatientID)
 		return
 	}
 	if len(users) == 0 {
@@ -141,9 +156,9 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			if sent {
 				continue
 			}
-			linked, err := r.Storage.IsLinked(u.UserID, appt.PatientID)
+			linked, err := r.Storage.CanReceivePatientNotice(u.UserID, appt.PatientID, appt.PatientPhone, patientIsMinor)
 			if err != nil {
-				log.Printf("reminders: class=storage_error op=IsLinked user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
+				log.Printf("reminders: class=storage_error op=CanReceive user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
 				continue
 			}
 			if !linked {
@@ -161,6 +176,22 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			}
 			if r.serviceFilter().ExcludedID(live.Service, live.ServiceID) {
 				log.Printf("skip planning=%d patient=%d reason=excluded_service", appt.PlanningID, appt.PatientID)
+				continue
+			}
+			// Fresh recipient rights from live booking (may SearchByPhone) — not the DueReminders snapshot.
+			liveMinor := LookupConfirmedMinor(ctx, r.Gateway, live.PatientPhone, live.PatientID, now)
+			okRecv, err := r.Storage.CanReceivePatientNotice(u.UserID, live.PatientID, live.PatientPhone, liveMinor)
+			if err != nil {
+				log.Printf("reminders: class=storage_error op=CanReceiveLive user_id=%d planning_id=%d", u.UserID, live.PlanningID)
+				continue
+			}
+			if !okRecv {
+				log.Printf("skip planning=%d user=%d reason=recipient_stale", live.PlanningID, u.UserID)
+				continue
+			}
+			// Final notifications_disabled gate: after all network/search/recipient checks, immediately before send.
+			if r.Policy != nil && r.Policy.Ready() && PatientNotificationsDisabled(live.PatientID, r.Policy.NotificationsDisabledIDs()) {
+				log.Printf("skip planning=%d patient=%d reason=notifications_disabled", live.PlanningID, live.PatientID)
 				continue
 			}
 			if err := r.Messenger.SendToUser(ctx, u.UserID, text, appt.PlanningID, appt.ApptVersion); err != nil {

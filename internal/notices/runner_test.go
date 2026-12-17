@@ -59,6 +59,10 @@ func (f *fakeGW) BookingByPlanningID(_ context.Context, planningID int64) (gatew
 	return gateway.BookingSnapshot{}, &gateway.Error{Op: "booking", Status: 404, Code: "NOT_FOUND"}
 }
 
+func (f *fakeGW) SearchByPhone(_ context.Context, _ string) ([]gateway.Patient, error) {
+	return nil, nil
+}
+
 type fakeSend struct {
 	n     int
 	tries int
@@ -354,7 +358,7 @@ func TestOutboxRecheck_WaitsUntilPolicyReady(t *testing.T) {
 		t.Fatalf("disabled after snapshot must not send, sent=%d", send.n)
 	}
 	status, reason, _, err := st.OutboxLookup(70, 1)
-	if err != nil || status != "dropped" || reason != "not_allowed" {
+	if err != nil || status != "dropped" || reason != "notifications_disabled" {
 		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 	}
 }
@@ -420,7 +424,7 @@ func TestOutboxRecheck_NotificationsDisabledBlocksPending(t *testing.T) {
 		t.Fatalf("disabled patient must not receive pending notice, sent=%d", send.n)
 	}
 	status, reason, _, err := st.OutboxLookup(61, 1)
-	if err != nil || status != "dropped" || reason != "not_allowed" {
+	if err != nil || status != "dropped" || reason != "notifications_disabled" {
 		t.Fatalf("status=%s reason=%s err=%v", status, reason, err)
 	}
 }
@@ -477,4 +481,3 @@ func TestOutboxEightFailuresDropped(t *testing.T) {
 		t.Fatal("no successful sends")
 	}
 }
-
