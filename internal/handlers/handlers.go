@@ -532,6 +532,10 @@ func (h *Handler) sendLinkedCards(ctx context.Context, chatID int64, link *stora
 		return h.max.SendMessage(ctx, chatID,
 			"Не удалось связаться с системой клиники. Попробуйте через минуту.")
 	}
+	if !gateway.PatientOnPhone(found, link.PatientID) {
+		log.Printf("cards membership user=%d class=phone_membership", link.UserID)
+		return h.askContact(ctx, chatID, cardsAccessRevoked)
+	}
 	today := h.today()
 	allow := h.effectiveLinkAllow()
 	var b strings.Builder

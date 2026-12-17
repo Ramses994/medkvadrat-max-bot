@@ -46,6 +46,20 @@ type Patient struct {
 	BirthDate string `json:"birth_date"`
 }
 
+// PatientOnPhone reports whether patientID is in a SearchByPhone result.
+// An empty or failed search is not membership; callers fail closed.
+func PatientOnPhone(pats []Patient, patientID int64) bool {
+	if patientID <= 0 {
+		return false
+	}
+	for _, p := range pats {
+		if int64(p.PatientID) == patientID {
+			return true
+		}
+	}
+	return false
+}
+
 type LabResult struct {
 	Name    string `json:"name"`
 	Value   string `json:"value"`

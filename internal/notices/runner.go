@@ -135,8 +135,12 @@ func (r *Runner) Tick(ctx context.Context) {
 				continue
 			}
 			patientIsMinor := reminders.LookupConfirmedMinor(ctx, r.Gateway, row.PatientPhone, row.PatientID, now)
-			users, err := reminders.RecipientsForPatientNotice(r.Storage, row.PatientID, row.PatientPhone, patientIsMinor)
-			if err != nil || len(users) == 0 {
+			users, err := reminders.RecipientsForPatientNotice(ctx, r.Gateway, r.Storage, row.PatientID, row.PatientPhone, patientIsMinor)
+			if err != nil {
+				log.Printf("booking notice: class=receive_error op=RecipientsForPatientNotice patient_id=%d", row.PatientID)
+				continue
+			}
+			if len(users) == 0 {
 				continue
 			}
 			for _, u := range users {
@@ -247,7 +251,7 @@ func (r *Runner) canReceive(ctx context.Context, userID, patientID int64, patien
 		return r.Linked(userID, patientID)
 	}
 	minor := reminders.LookupConfirmedMinor(ctx, r.Gateway, patientPhone, patientID, now)
-	return r.Storage.CanReceivePatientNotice(userID, patientID, patientPhone, minor)
+	return reminders.CanReceivePatientNotice(ctx, r.Gateway, r.Storage, userID, patientID, patientPhone, minor)
 }
 
 func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now time.Time, loc *time.Location) (reason string, retry bool, patientName string) {
@@ -268,7 +272,7 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 	}
 	ok, err := r.canReceive(ctx, it.UserID, it.PatientID, live.PatientPhone, now)
 	if err != nil {
-		log.Printf("booking notice: class=storage_error op=CanReceive planning_id=%d user_id=%d", it.PlanningID, it.UserID)
+		log.Printf("booking notice: class=receive_error op=CanReceive planning_id=%d user_id=%d", it.PlanningID, it.UserID)
 		return "", true, ""
 	}
 	if !ok {

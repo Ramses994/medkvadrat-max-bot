@@ -125,9 +125,9 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 	}
 
 	patientIsMinor := LookupConfirmedMinor(ctx, r.Gateway, appt.PatientPhone, appt.PatientID, now)
-	users, err := RecipientsForPatientNotice(r.Storage, appt.PatientID, appt.PatientPhone, patientIsMinor)
+	users, err := RecipientsForPatientNotice(ctx, r.Gateway, r.Storage, appt.PatientID, appt.PatientPhone, patientIsMinor)
 	if err != nil {
-		log.Printf("reminders: class=storage_error op=RecipientsForPatientNotice patient_id=%d", appt.PatientID)
+		log.Printf("reminders: class=receive_error op=RecipientsForPatientNotice patient_id=%d", appt.PatientID)
 		return
 	}
 	if len(users) == 0 {
@@ -156,9 +156,9 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			if sent {
 				continue
 			}
-			linked, err := r.Storage.CanReceivePatientNotice(u.UserID, appt.PatientID, appt.PatientPhone, patientIsMinor)
+			linked, err := CanReceivePatientNotice(ctx, r.Gateway, r.Storage, u.UserID, appt.PatientID, appt.PatientPhone, patientIsMinor)
 			if err != nil {
-				log.Printf("reminders: class=storage_error op=CanReceive user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
+				log.Printf("reminders: class=receive_error op=CanReceive user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
 				continue
 			}
 			if !linked {
@@ -178,11 +178,11 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 				log.Printf("skip planning=%d patient=%d reason=excluded_service", appt.PlanningID, appt.PatientID)
 				continue
 			}
-			// Fresh recipient rights from live booking (may SearchByPhone) — not the DueReminders snapshot.
+			// Fresh recipient rights from live booking, including direct-link phone membership.
 			liveMinor := LookupConfirmedMinor(ctx, r.Gateway, live.PatientPhone, live.PatientID, now)
-			okRecv, err := r.Storage.CanReceivePatientNotice(u.UserID, live.PatientID, live.PatientPhone, liveMinor)
+			okRecv, err := CanReceivePatientNotice(ctx, r.Gateway, r.Storage, u.UserID, live.PatientID, live.PatientPhone, liveMinor)
 			if err != nil {
-				log.Printf("reminders: class=storage_error op=CanReceiveLive user_id=%d planning_id=%d", u.UserID, live.PlanningID)
+				log.Printf("reminders: class=receive_error op=CanReceiveLive user_id=%d planning_id=%d", u.UserID, live.PlanningID)
 				continue
 			}
 			if !okRecv {

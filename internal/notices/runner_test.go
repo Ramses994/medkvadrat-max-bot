@@ -21,6 +21,8 @@ type fakeGW struct {
 	live       map[int64]gateway.BookingSnapshot
 	bookingErr error
 	statusFor  func(planningID int64) int
+	byPhone    map[string][]gateway.Patient
+	searchErr  error
 }
 
 func (f *fakeGW) NewBookings(_ context.Context, patientIDs []int64, cursor *gateway.BookingCursor, limit int) (gateway.NewBookingsPage, error) {
@@ -59,8 +61,34 @@ func (f *fakeGW) BookingByPlanningID(_ context.Context, planningID int64) (gatew
 	return gateway.BookingSnapshot{}, &gateway.Error{Op: "booking", Status: 404, Code: "NOT_FOUND"}
 }
 
-func (f *fakeGW) SearchByPhone(_ context.Context, _ string) ([]gateway.Patient, error) {
-	return nil, nil
+func (f *fakeGW) SearchByPhone(_ context.Context, phone string) ([]gateway.Patient, error) {
+	if f.searchErr != nil {
+		return nil, f.searchErr
+	}
+	if f.byPhone != nil {
+		return f.byPhone[phone], nil
+	}
+	seen := map[int64]struct{}{}
+	var out []gateway.Patient
+	add := func(id int64) {
+		if id <= 0 {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, gateway.Patient{PatientID: int(id), BirthDate: "1990-01-01"})
+	}
+	for _, p := range f.pages {
+		for _, it := range p.Items {
+			add(it.PatientID)
+		}
+	}
+	for _, s := range f.live {
+		add(s.PatientID)
+	}
+	return out, nil
 }
 
 type fakeSend struct {
@@ -169,7 +197,11 @@ func TestAudienceOver500Skipped(t *testing.T) {
 		allow[i] = id
 		_ = st.LinkVerified(id, id, "79990000000", "A", time.Now())
 	}
-	gw := &fakeGW{}
+	pats := make([]gateway.Patient, len(allow))
+	for i, id := range allow {
+		pats[i] = gateway.Patient{PatientID: int(id), BirthDate: "1990-01-01"}
+	}
+	gw := &fakeGW{byPhone: map[string][]gateway.Patient{"79990000000": pats}}
 	r := &Runner{
 		Gateway: gw, Storage: st, Sender: &fakeSend{},
 		LinkAllow: allow, ReminderAllow: allow,

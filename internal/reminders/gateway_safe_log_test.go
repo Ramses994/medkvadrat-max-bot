@@ -120,11 +120,9 @@ func TestProcessOne_BookingRecheckHTTPError_NoRawLeakInLogs(t *testing.T) {
 	}, msk(2026, time.June, 21, 10, 30), MoscowLocation())
 
 	out := buf.String()
-	if !strings.Contains(out, "class=gateway_error") || !strings.Contains(out, "op=BookingByPlanningID") {
+	// SearchByPhone fails closed before the booking fetch, so the safe log is the membership error.
+	if !strings.Contains(out, "class=receive_error") || !strings.Contains(out, "patient_id=55") {
 		t.Fatalf("expected safe recheck log, got %q", out)
-	}
-	if !strings.Contains(out, "planning_id=901") || !strings.Contains(out, "user_id=7") || !strings.Contains(out, "patient_id=55") {
-		t.Fatalf("expected safe ids, got %q", out)
 	}
 	for _, leak := range []string{leakToken, "+79995550123", "Секрет", "OTP-SECRET"} {
 		if strings.Contains(out, leak) {

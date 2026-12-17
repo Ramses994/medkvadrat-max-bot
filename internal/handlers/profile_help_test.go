@@ -217,6 +217,39 @@ func TestLinkedCards_RolesWithoutClosedNames(t *testing.T) {
 	}
 }
 
+func TestLinkedCards_RefusesWhenSourceCardGone(t *testing.T) {
+	today := time.Date(2024, 6, 15, 0, 0, 0, 0, time.UTC)
+	gw := &fakeGW{patients: []gateway.Patient{
+		{PatientID: 20, FullName: "Adult Sibling", BirthDate: "1985-01-01"},
+		{PatientID: 30, FullName: "Child Notice", BirthDate: "2015-01-01"},
+	}}
+	h, st := testHandler(t, []int64{10, 20, 30}, gw)
+	h.Now = func() time.Time { return today }
+	if err := st.LinkVerified(7, 10, "79990000000", "Adult Login", today); err != nil {
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
+	}
+	fm := h.max.(*fakeMax)
+	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "Мои карты")); err != nil {
+		t.Fatalf("check=2 class=%s", handlerErrClass(err))
+	}
+	if len(fm.messages) != 1 {
+		t.Fatalf("check=3 messages_n=%d", len(fm.messages))
+	}
+	body := fm.messages[0]
+	reconfirm := strings.Contains(body, "Сменить номер") && strings.Contains(body, "не показываем")
+	if !reconfirm {
+		t.Fatalf("check=4 class=reconfirm found=%t", reconfirm)
+	}
+	familyListed := strings.Contains(body, "Adult Sibling") || strings.Contains(body, "Child Notice") || strings.Contains(body, "Карты на вашем номере")
+	if familyListed {
+		t.Fatalf("check=5 class=family_listed found=%t", familyListed)
+	}
+	phoneLeak := strings.Contains(body, "7999") || strings.Contains(body, "+7")
+	if phoneLeak {
+		t.Fatalf("check=6 class=phone_leak found=%t", phoneLeak)
+	}
+}
+
 func TestSendWelcome_Verified_HasHelpButton(t *testing.T) {
 	h, st := testHandler(t, []int64{10}, &fakeGW{})
 	fm := &fakeMax{}
