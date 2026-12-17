@@ -205,9 +205,10 @@ func (h *Handler) sendWelcome(ctx context.Context, chatID int64, link *storage.U
 		}
 		return h.sendLinkedGreeting(ctx, chatID, fmt.Sprintf(
 			"Здравствуйте, %s!\n"+
-				"Я пришлю напоминания и уведомления о вашей записи в расписание.\n"+
+				"Я пришлю напоминания о вашей записи в расписание.\n"+
+				"«Мои карты» — какие профили на номере и куда идут уведомления.\n"+
 				"Справка: «Помощь» или /help.\n"+
-				"(Для смены профиля отправьте «Сменить номер»)",
+				"(Сменить профиль — «Сменить номер»)",
 			name))
 	}
 	return h.askContact(ctx, chatID, contactGreeting)
@@ -483,18 +484,20 @@ func (h *Handler) handleAuthenticated(ctx context.Context, chatID int64, link *s
 	switch {
 	case isHelpCommand(lower):
 		return h.sendHelp(ctx, chatID)
+	case isCardsCommand(lower):
+		return h.sendLinkedCards(ctx, chatID, link)
 	case strings.Contains(lower, "анализ"):
 		// Lab results are not offered in the bot — schedule communication only.
 		return h.max.SendMessage(ctx, chatID,
-			"В боте доступны напоминания и уведомления о записи в расписание.\n"+
+			"В боте — напоминания о записи в расписание.\n"+
 				"Результаты исследований смотрите в личном кабинете на сайте.\n"+
-				"Напишите «Помощь» или /help.\n"+
-				"(Для отвязки текущего профиля напишите «Сменить номер»).")
+				"Напишите «Помощь» или «Мои карты».\n"+
+				"(Отвязать профиль — «Сменить номер»).")
 	default:
 		return h.max.SendMessage(ctx, chatID,
-			"Я присылаю напоминания и уведомления о записи в расписание.\n"+
-				"Напишите «Помощь» или /help.\n"+
-				"(Для отвязки текущего профиля напишите «Сменить номер»).")
+			"Я присылаю напоминания о записи в расписание.\n"+
+				"Напишите «Помощь» или «Мои карты».\n"+
+				"(Отвязать профиль — «Сменить номер»).")
 	}
 }
 
@@ -506,6 +509,66 @@ func isHelpCommand(lower string) bool {
 	default:
 		return false
 	}
+}
+
+func isCardsCommand(lower string) bool {
+	switch strings.TrimSpace(lower) {
+	case "мои карты", "карты", "профили", "/cards":
+		return true
+	default:
+		return false
+	}
+}
+
+// sendLinkedCards lists phone cards with safe role tags: login, sibling adult, child notices, hidden.
+// Unknown-age and not-allowed cards are counted without names (no closed-link disclosure).
+func (h *Handler) sendLinkedCards(ctx context.Context, chatID int64, link *storage.UserLink) error {
+	if link == nil || !link.Verified() {
+		return h.askContact(ctx, chatID, contactGreeting)
+	}
+	found, err := h.gateway.SearchByPhone(ctx, link.Phone)
+	if err != nil {
+		log.Printf("gateway.SearchByPhone user=%d class=gateway_error", link.UserID)
+		return h.max.SendMessage(ctx, chatID,
+			"Не удалось связаться с системой клиники. Попробуйте через минуту.")
+	}
+	today := h.today()
+	allow := h.effectiveLinkAllow()
+	var b strings.Builder
+	b.WriteString("Карты на вашем номере:\n")
+	shown := 0
+	hidden := 0
+	for _, p := range found {
+		label := profileLabel(p.FullName, p.BirthDate)
+		switch birthAgeClass(p.BirthDate, today) {
+		case birthAgeAdult:
+			if !allow.Allowed(int64(p.PatientID)) {
+				hidden++
+				continue
+			}
+			shown++
+			if int64(p.PatientID) == link.PatientID {
+				fmt.Fprintf(&b, "\n• %s — ваш профиль для входа", label)
+			} else {
+				fmt.Fprintf(&b, "\n• %s — можно выбрать для входа (напишите «Сменить номер»)", label)
+			}
+		case birthAgeMinor:
+			shown++
+			fmt.Fprintf(&b, "\n• %s — уведомления о записи (ребёнок)", label)
+		default:
+			hidden++
+		}
+	}
+	if shown == 0 {
+		b.Reset()
+		b.WriteString("На номере пока нет карт, которые можно показать.")
+	}
+	if hidden > 0 {
+		fmt.Fprintf(&b, "\n\nСкрыто без права или без даты рождения: %d.", hidden)
+	}
+	b.WriteString("\n\nАнализы в боте недоступны — смотрите личный кабинет на сайте.")
+	b.WriteString("\nСправка: «Помощь» или /help.")
+	return h.max.SendMessage(ctx, chatID, b.String())
 }
 
 func greetingOrFallback(full string) string {

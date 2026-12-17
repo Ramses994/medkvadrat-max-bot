@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/maxclient"
@@ -74,43 +75,43 @@ func TestHelpCommand_BeforeAndAfterLink(t *testing.T) {
 		t.Fatalf("check=1 class=%s", handlerErrClass(err))
 	}
 	help := msg.messages[0]
-	needs := []string{"/help", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "отправьте контакт", "году рождения", "записи"}
+	needs := []string{"/help", "Мои карты", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "Поделиться контактом", "году рождения", "записи"}
 	for i, need := range needs {
 		if !strings.Contains(help, need) {
 			t.Fatalf("check=%d class=help_missing found=false", i+2)
 		}
 	}
 	if strings.Contains(help, "Мои анализы") {
-		t.Fatal("check=9 class=lab_advert found=true")
+		t.Fatal("check=10 class=lab_advert found=true")
 	}
 	if !helpKeyboardPresent(msg) {
-		t.Fatalf("check=10 class=help_keyboard found=%t", false)
+		t.Fatalf("check=11 class=help_keyboard found=%t", false)
 	}
 
 	if err := st.LinkVerified(7, 10, "79990000000", "Иванов Иван Иванович", h.today()); err != nil {
-		t.Fatalf("check=11 class=%s", handlerErrClass(err))
+		t.Fatalf("check=12 class=%s", handlerErrClass(err))
 	}
 	msg.messages = nil
 	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "помощь")); err != nil {
-		t.Fatalf("check=12 class=%s", handlerErrClass(err))
+		t.Fatalf("check=13 class=%s", handlerErrClass(err))
 	}
 	authOK := len(msg.messages) == 1 && strings.Contains(msg.messages[0], "Сменить номер")
 	if !authOK {
-		t.Fatalf("check=13 class=auth_help messages_n=%d ok=%t", len(msg.messages), authOK)
+		t.Fatalf("check=14 class=auth_help messages_n=%d ok=%t", len(msg.messages), authOK)
 	}
 	if !helpKeyboardPresent(msg) {
-		t.Fatalf("check=14 class=help_keyboard found=%t", false)
+		t.Fatalf("check=15 class=help_keyboard found=%t", false)
 	}
 
 	msg.messages = nil
 	msg.keyboards = nil
 	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "ПОМОЩЬ")); err != nil {
-		t.Fatalf("check=15 class=%s", handlerErrClass(err))
+		t.Fatalf("check=16 class=%s", handlerErrClass(err))
 	}
 	upperOK := len(msg.messages) == 1 && strings.Contains(msg.messages[0], "записи")
 	labLeak := len(msg.messages) == 1 && strings.Contains(msg.messages[0], "Мои анализы")
 	if !upperOK || labLeak {
-		t.Fatalf("check=16 class=uppercase_help ok=%t lab=%t messages_n=%d", upperOK, labLeak, len(msg.messages))
+		t.Fatalf("check=17 class=uppercase_help ok=%t lab=%t messages_n=%d", upperOK, labLeak, len(msg.messages))
 	}
 }
 
@@ -148,6 +149,71 @@ func TestHelpCallback_OpenSendsHelp(t *testing.T) {
 	}
 	if !helpKeyboardPresent(fm) {
 		t.Fatalf("check=4 class=help_keyboard found=%t", false)
+	}
+}
+
+func TestHelpCallback_ChatIDZero_FallsBackToUser(t *testing.T) {
+	st, err := storage.New(t.TempDir() + "/b-help0.db")
+	if err != nil {
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
+	}
+	defer st.Close()
+	fm := &fakeMax{}
+	h := &Handler{max: fm, gateway: &fakeGW{}, storage: st}
+	u := &maxclient.Update{
+		Callback: &maxclient.Callback{CallbackID: "cb-help0", Payload: helpCallbackOpen, User: &maxclient.User{UserID: 9}},
+		Message:  &maxclient.Message{Recipient: &maxclient.Recipient{ChatID: 0, ChatType: "dialog"}},
+	}
+	if err := h.OnMessageCallback(context.Background(), u); err != nil {
+		t.Fatalf("check=2 class=%s", handlerErrClass(err))
+	}
+	if len(fm.messages) != 1 || !strings.Contains(fm.messages[0], "Мои карты") {
+		t.Fatalf("check=3 class=help_user_fallback messages_n=%d", len(fm.messages))
+	}
+	byUser := len(fm.keyboards) == 1 && fm.keyboards[0].byUser && fm.keyboards[0].recipient == 9
+	if !byUser {
+		t.Fatalf("check=4 class=help_by_user ok=%t", byUser)
+	}
+}
+
+func TestLinkedCards_RolesWithoutClosedNames(t *testing.T) {
+	today := time.Date(2024, 6, 15, 0, 0, 0, 0, time.UTC)
+	gw := &fakeGW{patients: []gateway.Patient{
+		{PatientID: 10, FullName: "Adult Login", BirthDate: "1980-01-01"},
+		{PatientID: 20, FullName: "Adult Sibling", BirthDate: "1985-01-01"},
+		{PatientID: 30, FullName: "Child Notice", BirthDate: "2015-01-01"},
+		{PatientID: 40, FullName: "Hidden Closed", BirthDate: "1970-01-01"},
+		{PatientID: 50, FullName: "Hidden Unknown", BirthDate: ""},
+	}}
+	h, st := testHandler(t, []int64{10, 20, 30}, gw)
+	h.Now = func() time.Time { return today }
+	if err := st.LinkVerified(7, 10, "79990000000", "Adult Login", today); err != nil {
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
+	}
+	fm := h.max.(*fakeMax)
+	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "Мои карты")); err != nil {
+		t.Fatalf("check=2 class=%s", handlerErrClass(err))
+	}
+	if len(fm.messages) != 1 {
+		t.Fatalf("check=3 messages_n=%d", len(fm.messages))
+	}
+	body := fm.messages[0]
+	loginOK := strings.Contains(body, "Adult Login") && strings.Contains(body, "ваш профиль для входа")
+	siblingOK := strings.Contains(body, "Adult Sibling") && strings.Contains(body, "можно выбрать для входа")
+	childOK := strings.Contains(body, "Child Notice") && strings.Contains(body, "уведомления о записи (ребёнок)")
+	if !loginOK || !siblingOK || !childOK {
+		t.Fatalf("check=4 roles login=%t sibling=%t child=%t", loginOK, siblingOK, childOK)
+	}
+	closedLeak := strings.Contains(body, "Hidden Closed") || strings.Contains(body, "Hidden Unknown")
+	if closedLeak {
+		t.Fatalf("check=5 class=closed_name_leak found=%t", closedLeak)
+	}
+	if !strings.Contains(body, "Скрыто без права или без даты рождения: 2.") {
+		t.Fatalf("check=6 class=hidden_count found=false")
+	}
+	phoneLeak := strings.Contains(body, "7999") || strings.Contains(body, "+7")
+	if phoneLeak {
+		t.Fatalf("check=7 class=phone_leak found=%t", phoneLeak)
 	}
 }
 
