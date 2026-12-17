@@ -14,36 +14,63 @@ type PhoneSearcher interface {
 	SearchByPhone(ctx context.Context, phone string) ([]gateway.Patient, error)
 }
 
-// IsAdultBirth reports whether birth (YYYY-MM-DD) is at least 18 years before today.
-// Missing/unparseable birth is not adult.
-func IsAdultBirth(birth string, today time.Time) bool {
+// parseBirthDateStrict parses YYYY-MM-DD in loc. Rejects empty, short, and unparseable values.
+func parseBirthDateStrict(birth string, loc *time.Location) (time.Time, bool) {
 	birth = strings.TrimSpace(birth)
 	if len(birth) < 10 {
-		return false
+		return time.Time{}, false
 	}
-	loc := today.Location()
 	if loc == nil {
 		loc = time.UTC
 	}
 	born, err := time.ParseInLocation("2006-01-02", birth[:10], loc)
 	if err != nil {
-		return false
+		return time.Time{}, false
 	}
+	return born, true
+}
+
+// ageYearsFull returns whole years between born and today (calendar rule).
+func ageYearsFull(born, today time.Time) int {
 	age := today.Year() - born.Year()
 	if today.Month() < born.Month() || (today.Month() == born.Month() && today.Day() < born.Day()) {
 		age--
 	}
-	return age >= 18
+	return age
 }
 
-// IsConfirmedMinor is true only when birth is present and the patient is under 18.
-// Unknown age does not grant phone-family notice rights.
-func IsConfirmedMinor(birth string, today time.Time) bool {
-	birth = strings.TrimSpace(birth)
-	if len(birth) < 10 {
+// IsAdultBirth reports whether a successfully parsed birth is at least 18 years before today.
+// Missing/unparseable/future birth is not adult.
+func IsAdultBirth(birth string, today time.Time) bool {
+	loc := today.Location()
+	born, ok := parseBirthDateStrict(birth, loc)
+	if !ok {
 		return false
 	}
-	return !IsAdultBirth(birth, today)
+	today = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, loc)
+	if born.After(today) {
+		return false
+	}
+	return ageYearsFull(born, today) >= 18
+}
+
+// IsConfirmedMinor is true only when birth parses successfully, is not in the future,
+// and the confirmed age is strictly under 18. Bad/unknown dates never expand phone-family.
+func IsConfirmedMinor(birth string, today time.Time) bool {
+	loc := today.Location()
+	if loc == nil {
+		loc = time.UTC
+	}
+	born, ok := parseBirthDateStrict(birth, loc)
+	if !ok {
+		return false
+	}
+	today = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, loc)
+	if born.After(today) {
+		return false
+	}
+	age := ageYearsFull(born, today)
+	return age >= 0 && age < 18
 }
 
 // ExpandAudienceByPhone adds confirmed-minor MIS cards that share a verified contact phone

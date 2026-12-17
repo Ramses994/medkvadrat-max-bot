@@ -182,6 +182,21 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 				log.Printf("skip planning=%d patient=%d reason=excluded_service", appt.PlanningID, appt.PatientID)
 				continue
 			}
+			// Fresh policy + recipient rights from live booking — not the initial DueReminders snapshot.
+			if r.Policy != nil && r.Policy.Ready() && PatientNotificationsDisabled(live.PatientID, r.Policy.NotificationsDisabledIDs()) {
+				log.Printf("skip planning=%d patient=%d reason=notifications_disabled", live.PlanningID, live.PatientID)
+				continue
+			}
+			liveMinor := LookupConfirmedMinor(ctx, r.Gateway, live.PatientPhone, live.PatientID, now)
+			okRecv, err := r.Storage.CanReceivePatientNotice(u.UserID, live.PatientID, live.PatientPhone, liveMinor)
+			if err != nil {
+				log.Printf("reminders: class=storage_error op=CanReceiveLive user_id=%d planning_id=%d", u.UserID, live.PlanningID)
+				continue
+			}
+			if !okRecv {
+				log.Printf("skip planning=%d user=%d reason=recipient_stale", live.PlanningID, u.UserID)
+				continue
+			}
 			if err := r.Messenger.SendToUser(ctx, u.UserID, text, appt.PlanningID, appt.ApptVersion); err != nil {
 				log.Printf("reminders: class=send_failed user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
 				continue

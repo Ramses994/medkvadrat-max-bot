@@ -18,6 +18,7 @@ type fakeDueGateway struct {
 	bookingCalls int
 	lastPatients []int64
 	onBooking    func(id int64, row gateway.DueReminder) gateway.DueReminder
+	byPhone      map[string][]gateway.Patient
 }
 
 func (f *fakeDueGateway) DueReminders(ctx context.Context, from, to time.Time, patientIDs []int64) ([]gateway.DueReminder, error) {
@@ -45,8 +46,11 @@ func (f *fakeDueGateway) BookingByPlanningID(_ context.Context, planningID int64
 	return gateway.BookingSnapshot{}, errors.New("booking missing")
 }
 
-func (f *fakeDueGateway) SearchByPhone(_ context.Context, _ string) ([]gateway.Patient, error) {
-	return nil, nil
+func (f *fakeDueGateway) SearchByPhone(_ context.Context, phone string) ([]gateway.Patient, error) {
+	if f.byPhone == nil {
+		return nil, nil
+	}
+	return f.byPhone[phone], nil
 }
 
 type fakeMessenger struct {
@@ -294,6 +298,45 @@ func TestRunner_SecondRecipientSeesTheRevokeAfterTheFirstSendFails(t *testing.T)
 	r.Tick(context.Background())
 	marked, err := store.WasReminderSent(11, "d1", 1)
 	if err != nil || marked || len(msg.sent) != 0 || gw.bookingCalls < 2 {
-		t.Fatalf("sent=%v marked=%v bookings=%d err=%v", msg.sent, marked, gw.bookingCalls, err)
+		t.Fatalf("check=1 sent_n=%d marked=%t bookings=%d err_class=%t", len(msg.sent), marked, gw.bookingCalls, err != nil)
+	}
+}
+
+func TestProcessOne_LiveRecipientRecheckBlocksStalePhoneFamily(t *testing.T) {
+	store, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer store.Close()
+	// Parent linked to own adult card; minor sibling is phone-family only.
+	if err := store.LinkVerified(7, 100, "79990000000", "Parent", time.Now()); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	one := 1
+	row := gateway.DueReminder{
+		PlanningID: 44, PatientID: 101, PatientPhone: "79990000000",
+		MessengerNotify: &one, BotConsentService: "active",
+		Service: "Терапия", DateConsultation: "2026-06-24 10:30", ApptVersion: "v1",
+	}
+	gw := &fakeDueGateway{
+		rows: []gateway.DueReminder{row},
+		byPhone: map[string][]gateway.Patient{
+			"79990000000": {{PatientID: 101, BirthDate: "2015-01-01"}},
+		},
+		onBooking: func(_ int64, live gateway.DueReminder) gateway.DueReminder {
+			// Fresh booking phone no longer matches the parent's verified phone.
+			live.PatientPhone = "79991111111"
+			return live
+		},
+	}
+	msg := &fakeMessenger{}
+	r := &Runner{
+		Gateway: gw, Storage: store, Messenger: msg,
+		LinkAllowAll: true, Allowlist: []int64{100, 101},
+		Now: func() time.Time { return msk(2026, time.June, 21, 10, 30) },
+	}
+	r.Tick(context.Background())
+	if len(msg.sent) != 0 {
+		t.Fatalf("check=3 live_recheck_must_block sent_n=%d", len(msg.sent))
 	}
 }

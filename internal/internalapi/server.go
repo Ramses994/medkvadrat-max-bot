@@ -47,6 +47,7 @@ type deliverBody struct {
 	Phone             string  `json:"phone"`
 	Code              string  `json:"code"`
 	TTLSeconds        int     `json:"ttl_seconds"`
+	UserID            int64   `json:"user_id"`
 	AllowedPatientIDs []int64 `json:"allowed_patient_ids"`
 }
 
@@ -244,6 +245,10 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "VALIDATION", "phone и code обязательны")
 		return
 	}
+	if body.UserID <= 0 {
+		writeErr(w, http.StatusBadRequest, "VALIDATION", "user_id обязателен")
+		return
+	}
 	allowed := normalizeAllowedIDs(body.AllowedPatientIDs)
 	if len(allowed) == 0 {
 		writeErr(w, http.StatusBadRequest, "VALIDATION", "allowed_patient_ids обязателен")
@@ -260,7 +265,20 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL", "Внутренняя ошибка")
 		return
 	}
-	if len(links) == 0 || links[0].UserID <= 0 {
+	// Target user_id + confirmed binding + allowlisted cards — never deliver for a sibling user.
+	var patientIDs []int64
+	seen := map[int64]struct{}{}
+	for _, link := range links {
+		if link.UserID != body.UserID || link.PatientID <= 0 {
+			continue
+		}
+		if _, ok := seen[link.PatientID]; ok {
+			continue
+		}
+		seen[link.PatientID] = struct{}{}
+		patientIDs = append(patientIDs, link.PatientID)
+	}
+	if len(patientIDs) == 0 {
 		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
 		return
 	}
@@ -276,55 +294,18 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request) {
 
 	sendCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	// Group by recipient. Never merge cards of different user_id into one confirmation list.
-	order, byUser := groupLinksByUser(links)
-	if len(order) == 0 {
-		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
+	if err := s.Messenger.SendToUser(sendCtx, body.UserID, text); err != nil {
+		kind, status := classifySendError(err)
+		s.logf("otp deliver send failed class=%s status=%d user_id=%d patient_id=%d", kind, status, body.UserID, patientIDs[0])
+		writeErr(w, http.StatusBadGateway, "MAX_UNAVAILABLE", "MAX временно недоступен")
 		return
 	}
-
-	type delivery struct {
-		UserID     int64   `json:"user_id"`
-		PatientIDs []int64 `json:"patient_ids"`
-	}
-	deliveries := make([]delivery, 0, len(order))
-	var primaryUser int64
-	var primaryPatient int64
-	var primaryIDs []int64
-	failures := 0
-	for _, uid := range order {
-		b := byUser[uid]
-		if err := s.Messenger.SendToUser(sendCtx, b.userID, text); err != nil {
-			kind, status := classifySendError(err)
-			s.logf("otp deliver send failed class=%s status=%d user_id=%d patient_id=%d", kind, status, b.userID, b.patientIDs[0])
-			failures++
-			continue
-		}
-		ids := append([]int64(nil), b.patientIDs...)
-		deliveries = append(deliveries, delivery{UserID: b.userID, PatientIDs: ids})
-		if primaryUser == 0 {
-			primaryUser = b.userID
-			primaryPatient = b.patientIDs[0]
-			primaryIDs = ids
-		}
-	}
-	if len(deliveries) == 0 {
-		if failures > 0 {
-			writeErr(w, http.StatusBadGateway, "MAX_UNAVAILABLE", "MAX временно недоступен")
-			return
-		}
-		writeErr(w, http.StatusNotFound, "MAX_NOT_LINKED", "Нет подтверждённой привязки MAX")
-		return
-	}
-	// Top-level patient_ids stay scoped to one recipient (primary). Other recipients are
-	// listed only under deliveries — API must issue independent codes per user_id.
-	s.logf("otp deliver sent user_id=%d patient_id=%d recipients=%d send_failures=%d", primaryUser, primaryPatient, len(deliveries), failures)
+	s.logf("otp deliver sent user_id=%d patient_id=%d bindings=%d", body.UserID, patientIDs[0], len(patientIDs))
 	writeOK(w, map[string]any{
 		"delivered":   true,
-		"patient_id":  primaryPatient,
-		"patient_ids": primaryIDs,
-		"user_id":     primaryUser,
-		"deliveries":  deliveries,
+		"patient_id":  patientIDs[0],
+		"patient_ids": patientIDs,
+		"user_id":     body.UserID,
 	})
 }
 
