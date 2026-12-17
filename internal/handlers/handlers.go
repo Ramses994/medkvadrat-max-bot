@@ -19,8 +19,6 @@ import (
 const (
 	registryPhone   = "+7 (499) 288-88-14"
 	botTestModeText = "Бот пока работает в тестовом режиме. Обратитесь в регистратуру: +7 (499) 288-88-14"
-	labDaysBack     = 90
-	maxPanelsShow   = 5
 )
 
 type Handler struct {
@@ -207,7 +205,7 @@ func (h *Handler) sendWelcome(ctx context.Context, chatID int64, link *storage.U
 		}
 		return h.sendLinkedGreeting(ctx, chatID, fmt.Sprintf(
 			"Здравствуйте, %s!\n"+
-				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.\n"+
+				"Я пришлю напоминания и уведомления о вашей записи в расписание.\n"+
 				"Справка: «Помощь» или /help.\n"+
 				"(Для смены профиля отправьте «Сменить номер»)",
 			name))
@@ -239,7 +237,10 @@ func (h *Handler) handleAuthentication(ctx context.Context, chatID, userID int64
 
 	allAdults := filterAdults(h.today(), found)
 	adults := filterAllowedPatients(h.effectiveLinkAllow(), allAdults)
-	log.Printf("link attempt user=%d found=%d adults=%d allowed_adults=%d", userID, len(found), len(allAdults), len(adults))
+	minorsHidden, unknownAgeHidden := countHiddenByAge(h.today(), found)
+	// Minors / unknown age stay out of the self-link chooser (family notices use the adult binding).
+	log.Printf("link attempt user=%d found=%d adults=%d allowed_adults=%d minors_hidden=%d unknown_age_hidden=%d",
+		userID, len(found), len(allAdults), len(adults), minorsHidden, unknownAgeHidden)
 	if len(found) == 0 {
 		h.logLink(userID, 0, "no_patient")
 		return h.max.SendMessage(ctx, chatID, contactNotFound)
@@ -271,7 +272,7 @@ func (h *Handler) handleAuthentication(ctx context.Context, chatID, userID int64
 		h.logLink(userID, int64(p.PatientID), "linked")
 		if err := h.sendLinkedGreeting(ctx, chatID, fmt.Sprintf(
 			"Здравствуйте, %s!\n\n"+
-				"Отправьте «Мои анализы», чтобы посмотреть последние результаты.\n"+
+				"Я пришлю напоминания и уведомления о вашей записи в расписание.\n"+
 				"Справка: «Помощь» или /help.",
 			greetingOrFallback(p.FullName))); err != nil {
 			return err
@@ -443,7 +444,7 @@ func (h *Handler) confirmBirth(ctx context.Context, chatID, userID int64, phone 
 	h.logLink(userID, selectedID, "linked")
 	if err := h.sendLinkedGreeting(ctx, chatID, fmt.Sprintf(
 		"Вы успешно авторизовались как %s! ✅\n\n"+
-			"Отправьте «Мои анализы», чтобы посмотреть результаты.\n"+
+			"Я пришлю напоминания и уведомления о вашей записи в расписание.\n"+
 			"Справка: «Помощь» или /help.\n"+
 			"(Для выбора другого профиля отправьте «Сменить номер»)",
 		selected.FullName)); err != nil {
@@ -483,11 +484,16 @@ func (h *Handler) handleAuthenticated(ctx context.Context, chatID int64, link *s
 	case isHelpCommand(lower):
 		return h.sendHelp(ctx, chatID)
 	case strings.Contains(lower, "анализ"):
-		return h.sendLabPanels(ctx, chatID, link)
+		// Lab results are not offered in the bot — schedule communication only.
+		return h.max.SendMessage(ctx, chatID,
+			"В боте доступны напоминания и уведомления о записи в расписание.\n"+
+				"Результаты исследований смотрите в личном кабинете на сайте.\n"+
+				"Напишите «Помощь» или /help.\n"+
+				"(Для отвязки текущего профиля напишите «Сменить номер»).")
 	default:
 		return h.max.SendMessage(ctx, chatID,
-			"Пока я умею показывать результаты анализов и присылать напоминания о записи.\n"+
-				"Напишите «Мои анализы» или «Помощь».\n"+
+			"Я присылаю напоминания и уведомления о записи в расписание.\n"+
+				"Напишите «Помощь» или /help.\n"+
 				"(Для отвязки текущего профиля напишите «Сменить номер»).")
 	}
 }
@@ -509,70 +515,7 @@ func greetingOrFallback(full string) string {
 	return "пациент"
 }
 
-func (h *Handler) sendLabPanels(ctx context.Context, chatID int64, link *storage.UserLink) error {
-	if !link.Verified() {
-		return h.askContact(ctx, chatID, contactGreeting)
-	}
-	if !h.effectiveLinkAllow().Allowed(link.PatientID) {
-		return h.sendTestMode(ctx, chatID)
-	}
-	found, err := h.gateway.SearchByPhone(ctx, link.Phone)
-	if err != nil {
-		log.Printf("gateway.SearchByPhone patient_id=%d class=gateway_error", link.PatientID)
-		return h.max.SendMessage(ctx, chatID, "Не удалось загрузить анализы. Попробуйте через минуту.")
-	}
-	still := false
-	for _, p := range filterAdults(h.today(), filterAllowedPatients(h.effectiveLinkAllow(), found)) {
-		if int64(p.PatientID) == link.PatientID {
-			still = true
-			break
-		}
-	}
-	if !still {
-		_ = h.storage.Unlink(link.UserID)
-		h.logLink(link.UserID, link.PatientID, "no_patient")
-		return h.askContact(ctx, chatID, contactNotFound+"\n\n"+contactGreeting)
-	}
-	panels, err := h.gateway.GetLabPanels(ctx, int(link.PatientID), labDaysBack)
-	if err != nil {
-		log.Printf("gateway.GetLabPanels patient_id=%d class=gateway_error", link.PatientID)
-		return h.max.SendMessage(ctx, chatID,
-			"Не удалось загрузить анализы. Попробуйте через минуту.")
-	}
-	if len(panels) == 0 {
-		return h.max.SendMessage(ctx, chatID, fmt.Sprintf(
-			"За последние %d дней результатов анализов не найдено.", labDaysBack))
-	}
-
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("🔬 Ваши анализы за последние %d дней:\n\n", labDaysBack))
-	for i, p := range panels {
-		if i >= maxPanelsShow {
-			b.WriteString(fmt.Sprintf("\n...и ещё %d результатов", len(panels)-maxPanelsShow))
-			break
-		}
-		name := panelDisplayName(&p)
-		marker := "✓"
-		if p.HasOutOfRange {
-			marker = "⚠️"
-		}
-		b.WriteString(fmt.Sprintf("%s %s\n    %s · тестов: %d\n\n",
-			marker, name, p.ReadyAt, p.TestsCount))
-	}
-	return h.max.SendMessage(ctx, chatID, b.String())
-}
-
 // ===== Хелперы =====
-
-func panelDisplayName(p *gateway.LabPanel) string {
-	if p.PanelName != "" {
-		return p.PanelName
-	}
-	if len(p.Tests) > 0 && p.Tests[0].Name != "" {
-		return p.Tests[0].Name
-	}
-	return "Результат исследования"
-}
 
 func extractChatID(m *maxclient.Message) int64 {
 	if m.Recipient != nil && m.Recipient.ChatID != 0 {

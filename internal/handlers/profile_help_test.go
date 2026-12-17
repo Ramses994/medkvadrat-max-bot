@@ -17,18 +17,21 @@ func TestProfileLabel_FullFIOAndYear(t *testing.T) {
 	got := profileLabel("Щебетова Елена Владимировна", "1986-03-15")
 	want := "Щебетова Елена Владимировна, 1986"
 	if got != want {
-		t.Fatalf("got %q want %q", got, want)
+		t.Fatalf("check=1 class=label_mismatch equal=%t", got == want)
 	}
-	if strings.Contains(got, "Щ.") || strings.Contains(got, "Е.") {
-		t.Fatalf("must not use initials-only label: %q", got)
+	hasInitials := strings.Contains(got, "Щ.") || strings.Contains(got, "Е.")
+	if hasInitials {
+		t.Fatalf("check=2 class=initials_only found=%t", hasInitials)
 	}
 	twinA := profileLabel("Иванов Иван Иванович", "1986-01-01")
 	twinB := profileLabel("Иванов Иван Иванович", "1987-01-02")
 	if twinA == twinB {
-		t.Fatalf("profiles with different birth years must differ: %q vs %q", twinA, twinB)
+		t.Fatal("check=3 class=twins_same found=true")
 	}
-	if !strings.Contains(twinA, "Иванов Иван Иванович") || !strings.Contains(twinB, "1987") {
-		t.Fatalf("labels=%q %q", twinA, twinB)
+	hasName := strings.Contains(twinA, "Иванов Иван Иванович")
+	hasYear := strings.Contains(twinB, "1987")
+	if !hasName || !hasYear {
+		t.Fatalf("check=4 class=label_parts name=%t year=%t", hasName, hasYear)
 	}
 }
 
@@ -40,20 +43,25 @@ func TestAskWhichAdult_TwinsSameInitialsAndBirthDisambiguate(t *testing.T) {
 	h, _ := testHandler(t, []int64{101, 102}, gw)
 	fm := h.max.(*fakeMax)
 	if err := h.handleAuthentication(context.Background(), 1, 42, "+79991112233"); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
 	}
 	if len(fm.messages) == 0 {
-		t.Fatal("no list")
+		t.Fatal("check=2 class=no_list found=true")
 	}
 	list := fm.messages[0]
-	if !strings.Contains(list, "карточка 101") || !strings.Contains(list, "карточка 102") {
-		t.Fatalf("twins must be disambiguated without full DOB: %q", list)
+	has101 := strings.Contains(list, "карточка 101")
+	has102 := strings.Contains(list, "карточка 102")
+	if !has101 || !has102 {
+		t.Fatalf("check=3 class=twins_undisambiguated c101=%t c102=%t", has101, has102)
 	}
-	if strings.Contains(list, "05-05") || strings.Contains(list, "05.05") {
-		t.Fatalf("full birth date leaked before verification: %q", list)
+	dobLeak := strings.Contains(list, "05-05") || strings.Contains(list, "05.05")
+	if dobLeak {
+		t.Fatalf("check=4 class=dob_leak found=%t", dobLeak)
 	}
-	if !strings.Contains(list, "отправьте «Сменить номер»") || strings.Contains(list, "нажмите «Сменить номер»") {
-		t.Fatalf("must say отправьте, not нажмите: %q", list)
+	sendCue := strings.Contains(list, "отправьте «Сменить номер»")
+	clickCue := strings.Contains(list, "нажмите «Сменить номер»")
+	if !sendCue || clickCue {
+		t.Fatalf("check=5 class=change_number_cue send=%t click=%t", sendCue, clickCue)
 	}
 }
 
@@ -63,39 +71,46 @@ func TestHelpCommand_BeforeAndAfterLink(t *testing.T) {
 	h.max = msg
 
 	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "/help")); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
 	}
 	help := msg.messages[0]
-	for _, need := range []string{"Мои анализы", "/help", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "отправьте контакт", "году рождения"} {
+	needs := []string{"/help", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "отправьте контакт", "году рождения", "записи"}
+	for i, need := range needs {
 		if !strings.Contains(help, need) {
-			t.Fatalf("help missing %q in %q", need, help)
+			t.Fatalf("check=%d class=help_missing found=false", i+2)
 		}
 	}
+	if strings.Contains(help, "Мои анализы") {
+		t.Fatal("check=9 class=lab_advert found=true")
+	}
 	if !helpKeyboardPresent(msg) {
-		t.Fatalf("/help must include ПОМОЩЬ button: keyboards=%v", msg.keyboards)
+		t.Fatalf("check=10 class=help_keyboard found=%t", false)
 	}
 
 	if err := st.LinkVerified(7, 10, "79990000000", "Иванов Иван Иванович", h.today()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=11 class=%s", handlerErrClass(err))
 	}
 	msg.messages = nil
 	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "помощь")); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=12 class=%s", handlerErrClass(err))
 	}
-	if len(msg.messages) != 1 || !strings.Contains(msg.messages[0], "Сменить номер") {
-		t.Fatalf("auth help=%v", msg.messages)
+	authOK := len(msg.messages) == 1 && strings.Contains(msg.messages[0], "Сменить номер")
+	if !authOK {
+		t.Fatalf("check=13 class=auth_help messages_n=%d ok=%t", len(msg.messages), authOK)
 	}
 	if !helpKeyboardPresent(msg) {
-		t.Fatalf("auth help must include ПОМОЩЬ button: keyboards=%v", msg.keyboards)
+		t.Fatalf("check=14 class=help_keyboard found=%t", false)
 	}
 
 	msg.messages = nil
 	msg.keyboards = nil
 	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "ПОМОЩЬ")); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=15 class=%s", handlerErrClass(err))
 	}
-	if len(msg.messages) != 1 || !strings.Contains(msg.messages[0], "Мои анализы") {
-		t.Fatalf("uppercase help=%v", msg.messages)
+	upperOK := len(msg.messages) == 1 && strings.Contains(msg.messages[0], "записи")
+	labLeak := len(msg.messages) == 1 && strings.Contains(msg.messages[0], "Мои анализы")
+	if !upperOK || labLeak {
+		t.Fatalf("check=16 class=uppercase_help ok=%t lab=%t messages_n=%d", upperOK, labLeak, len(msg.messages))
 	}
 }
 
@@ -115,7 +130,7 @@ func helpKeyboardPresent(fm *fakeMax) bool {
 func TestHelpCallback_OpenSendsHelp(t *testing.T) {
 	st, err := storage.New(t.TempDir() + "/b.db")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
 	}
 	defer st.Close()
 	fm := &fakeMax{}
@@ -125,13 +140,14 @@ func TestHelpCallback_OpenSendsHelp(t *testing.T) {
 		Message:  &maxclient.Message{Recipient: &maxclient.Recipient{ChatID: 1, ChatType: "dialog"}},
 	}
 	if err := h.OnMessageCallback(context.Background(), u); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=2 class=%s", handlerErrClass(err))
 	}
-	if len(fm.messages) != 1 || !strings.Contains(fm.messages[0], "/help") {
-		t.Fatalf("help callback messages=%v", fm.messages)
+	helpOK := len(fm.messages) == 1 && strings.Contains(fm.messages[0], "/help")
+	if !helpOK {
+		t.Fatalf("check=3 class=help_callback messages_n=%d ok=%t", len(fm.messages), helpOK)
 	}
 	if !helpKeyboardPresent(fm) {
-		t.Fatalf("help callback must reattach keyboard: %v", fm.keyboards)
+		t.Fatalf("check=4 class=help_keyboard found=%t", false)
 	}
 }
 
@@ -140,17 +156,17 @@ func TestSendWelcome_Verified_HasHelpButton(t *testing.T) {
 	fm := &fakeMax{}
 	h.max = fm
 	if err := st.LinkVerified(5, 10, "79990000000", "Иванов Иван Иванович", h.today()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
 	}
 	link, err := st.GetByUserID(5)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=2 class=%s", handlerErrClass(err))
 	}
 	if err := h.sendWelcome(context.Background(), 1, link); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=3 class=%s", handlerErrClass(err))
 	}
 	if !helpKeyboardPresent(fm) {
-		t.Fatalf("welcome must include help button: %v", fm.keyboards)
+		t.Fatalf("check=4 class=help_keyboard found=%t", false)
 	}
 }
 
@@ -159,20 +175,22 @@ func TestSendWelcome_UsesGreetingName(t *testing.T) {
 	msg := &fakeMax{}
 	h.max = msg
 	if err := st.LinkVerified(5, 10, "79990000000", "Иванов Иван Иванович", h.today()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
 	}
 	link, err := st.GetByUserID(5)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=2 class=%s", handlerErrClass(err))
 	}
 	if err := h.sendWelcome(context.Background(), 1, link); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=3 class=%s", handlerErrClass(err))
 	}
-	if len(msg.messages) != 1 || !strings.Contains(msg.messages[0], "Здравствуйте, Иван Иванович!") {
-		t.Fatalf("welcome=%v", msg.messages)
+	greetOK := len(msg.messages) == 1 && strings.Contains(msg.messages[0], "Здравствуйте, Иван Иванович!")
+	if !greetOK {
+		t.Fatalf("check=4 class=welcome_greeting messages_n=%d ok=%t", len(msg.messages), greetOK)
 	}
-	if strings.Contains(msg.messages[0], "Иванов Иван Иванович!") {
-		t.Fatalf("welcome must not dump surname in greeting: %q", msg.messages[0])
+	surnameDump := len(msg.messages) == 1 && strings.Contains(msg.messages[0], "Иванов Иван Иванович!")
+	if surnameDump {
+		t.Fatalf("check=5 class=surname_in_greeting found=%t", surnameDump)
 	}
 }
 
@@ -186,15 +204,17 @@ func TestHandleAuthentication_GatewayError_NoRawLeakInLogs(t *testing.T) {
 	gw := &fakeGW{searchErr: errors.New("gateway failed " + secret)}
 	h, _ := testHandler(t, []int64{10}, gw)
 	if err := h.handleAuthentication(context.Background(), 1, 42, "+79991112233"); err != nil {
-		t.Fatal(err)
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
 	}
 	out := buf.String()
-	if !strings.Contains(out, "class=gateway_error") || !strings.Contains(out, "user=42") {
-		t.Fatalf("expected safe class log, got %q", out)
+	classOK := strings.Contains(out, "class=gateway_error")
+	userOK := strings.Contains(out, "user=42")
+	if !classOK || !userOK {
+		t.Fatalf("check=2 class=safe_log class_ok=%t user_ok=%t", classOK, userOK)
 	}
-	for _, leak := range []string{secret, "+79991234567", "OTP-SECRET", "gateway failed"} {
+	for i, leak := range []string{secret, "+79991234567", "OTP-SECRET", "gateway failed"} {
 		if strings.Contains(out, leak) {
-			t.Fatalf("sensitive value leaked %q in %q", leak, out)
+			t.Fatalf("check=%d class=pii_in_log found=%t", i+3, true)
 		}
 	}
 }

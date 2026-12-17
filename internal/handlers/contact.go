@@ -14,7 +14,7 @@ import (
 
 const (
 	contactButton     = maxclient.ContactButtonText
-	contactGreeting   = "Здравствуйте! Я бот сети клиник МедКвадрат.\n\nЧтобы смотреть анализы и получать сообщения, подтвердите свой номер кнопкой ниже.\n\nПосле привязки доступны команды «Помощь» /help — список возможностей, «Мои анализы», «Сменить номер»."
+	contactGreeting   = "Здравствуйте! Я бот сети клиник МедКвадрат.\n\nЧтобы получать сообщения о записи, подтвердите свой номер кнопкой ниже.\n\nПосле привязки доступны команды «Помощь» /help — список возможностей, «Сменить номер»."
 	contactTypedPhone = "Чтобы подтвердить номер, нажмите кнопку „Поделиться контактом“ ниже"
 	contactNotOwn     = "Отправьте, пожалуйста, свой контакт кнопкой ниже"
 	contactNotFound   = "По этому номеру не нашли пациента. Обратитесь в регистратуру: +7 (499) 288-88-14"
@@ -23,14 +23,13 @@ const (
 	helpText          = "Я бот сети клиник МедКвадрат.\n\n" +
 		"Привязка номера:\n" +
 		"• Отправьте контакт кнопкой „Поделиться контактом“ — бот свяжет MAX с вашей картой в клинике.\n" +
-		"• Если на один номер несколько карточек, выберите свой профиль по ФИО и году рождения.\n\n" +
+		"• Если на один номер несколько взрослых карточек, выберите свой профиль по ФИО и году рождения.\n\n" +
 		"Команды:\n" +
-		"• «Мои анализы» — последние результаты исследований\n" +
 		"• «Сменить номер» / «Отвязать» / /logout — отвязка; затем снова отправьте контакт и при необходимости выберите карточку\n" +
 		"• «Включить уведомления» / «Отключить уведомления» — служебные сообщения о записи для текущей карточки\n" +
 		"• «Отписаться от акций» — отключить рекламные сообщения\n" +
 		"• «Помощь», «ПОМОЩЬ» / /help / справка / команды — эта справка\n\n" +
-		"Напоминания о записи приходят только для привязанного профиля и только если для этой карточки разрешены сообщения."
+		"Напоминания и уведомления о записи приходят только для привязанного профиля и только если для этой карточки разрешены сообщения."
 )
 
 func helpInlineKeyboard() [][]maxclient.CallbackButton {
@@ -168,20 +167,52 @@ func filterAdults(today time.Time, patients []gateway.Patient) []gateway.Patient
 	return out
 }
 
-func adult(birth string, today time.Time) bool {
+// countHiddenByAge splits non-adult cards into confirmed minors vs unparseable/unknown age.
+// Both stay excluded from the self-link chooser.
+func countHiddenByAge(today time.Time, patients []gateway.Patient) (minors, unknownAge int) {
+	for _, p := range patients {
+		switch birthAgeClass(p.BirthDate, today) {
+		case birthAgeAdult:
+			continue
+		case birthAgeMinor:
+			minors++
+		default:
+			unknownAge++
+		}
+	}
+	return minors, unknownAge
+}
+
+const (
+	birthAgeAdult   = "adult"
+	birthAgeMinor   = "minor"
+	birthAgeUnknown = "unknown"
+)
+
+func birthAgeClass(birth string, today time.Time) string {
 	birth = strings.TrimSpace(birth)
 	if len(birth) < 10 {
-		return false
+		return birthAgeUnknown
 	}
 	born, err := time.ParseInLocation("2006-01-02", birth[:10], today.Location())
 	if err != nil {
-		return false
+		return birthAgeUnknown
 	}
 	age := today.Year() - born.Year()
 	if today.Month() < born.Month() || (today.Month() == born.Month() && today.Day() < born.Day()) {
 		age--
 	}
-	return age >= 18
+	if age < 0 {
+		return birthAgeUnknown
+	}
+	if age >= 18 {
+		return birthAgeAdult
+	}
+	return birthAgeMinor
+}
+
+func adult(birth string, today time.Time) bool {
+	return birthAgeClass(birth, today) == birthAgeAdult
 }
 
 func profileLabel(full, birth string) string {
