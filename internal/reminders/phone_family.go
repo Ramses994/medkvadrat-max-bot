@@ -78,17 +78,15 @@ func IsConfirmedMinor(birth string, today time.Time) bool {
 	return age >= 0 && age < 18
 }
 
-// ExpandAudienceByPhone adds confirmed-minor MIS cards that share a verified contact phone
-// with any base audience member. Other adults are never pulled in by phone alone.
+// ExpandAudienceByPhone adds every MIS card that shares a verified contact phone
+// with any base audience member (family notices/reminders by phone).
 func ExpandAudienceByPhone(ctx context.Context, search PhoneSearcher, store *storage.Storage, base []int64, now time.Time) ([]int64, error) {
 	if search == nil || store == nil || len(base) == 0 {
 		out := make([]int64, len(base))
 		copy(out, base)
 		return out, nil
 	}
-	if now.IsZero() {
-		now = time.Now()
-	}
+	_ = now
 	seen := map[int64]struct{}{}
 	var out []int64
 	add := func(id int64) {
@@ -124,9 +122,6 @@ func ExpandAudienceByPhone(ctx context.Context, search PhoneSearcher, store *sto
 			continue
 		}
 		for _, p := range pats {
-			if !IsConfirmedMinor(p.BirthDate, now) {
-				continue
-			}
 			add(int64(p.PatientID))
 		}
 	}
@@ -158,8 +153,10 @@ func LookupConfirmedMinor(ctx context.Context, search PhoneSearcher, phone strin
 }
 
 // RecipientsForPatientNotice returns users allowed to receive notices for the card.
-// Direct verified links always qualify. Phone-verified users qualify only for confirmed minors
-// (family EMR), never for other adults by shared contact alone.
+// Direct verified links always qualify.
+// Phone-verified users also qualify for confirmed minors and for adults that have no
+// verified MAX link of their own (orphan family card). Adults claimed by another
+// independent MAX binding stay mutual-forbid (direct recipients only).
 func RecipientsForPatientNotice(store *storage.Storage, patientID int64, patientPhone string, patientIsMinor bool) ([]storage.UserLink, error) {
 	if store == nil {
 		return nil, nil
@@ -172,7 +169,8 @@ func RecipientsForPatientNotice(store *storage.Storage, patientID int64, patient
 	for _, u := range direct {
 		byUser[u.UserID] = u
 	}
-	if patientIsMinor {
+	phoneFamily := patientIsMinor || len(direct) == 0
+	if phoneFamily {
 		phone := strings.TrimSpace(patientPhone)
 		if phone != "" {
 			byPhone, err := store.VerifiedUsersByPhone(phone)

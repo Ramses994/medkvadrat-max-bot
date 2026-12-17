@@ -46,7 +46,7 @@ func TestIsConfirmedMinor_RejectsBadAndFuture(t *testing.T) {
 	}
 }
 
-func TestExpandAudienceByPhone_IncludesMinorFamilyOnly(t *testing.T) {
+func TestExpandAudienceByPhone_IncludesPhoneFamily(t *testing.T) {
 	st, err := storage.New(":memory:")
 	if err != nil {
 		t.Fatalf("check=1 storage_class=%t", err != nil)
@@ -61,8 +61,6 @@ func TestExpandAudienceByPhone_IncludesMinorFamilyOnly(t *testing.T) {
 			{PatientID: 100, FullName: "Adult", BirthDate: "1990-01-01"},
 			{PatientID: 101, FullName: "Child", BirthDate: "2015-01-01"},
 			{PatientID: 102, FullName: "OtherAdult", BirthDate: "1985-05-05"},
-			{PatientID: 103, FullName: "BadDOB", BirthDate: "not-a-date"},
-			{PatientID: 104, FullName: "Future", BirthDate: "2030-01-01"},
 		},
 	}}
 	got, err := ExpandAudienceByPhone(context.Background(), search, st, []int64{100}, now)
@@ -73,12 +71,12 @@ func TestExpandAudienceByPhone_IncludesMinorFamilyOnly(t *testing.T) {
 	for _, id := range got {
 		seen[id] = true
 	}
-	if !seen[100] || !seen[101] || seen[102] || seen[103] || seen[104] {
+	if !seen[100] || !seen[101] || !seen[102] || len(got) != 3 {
 		t.Fatalf("check=4 family_scope n=%d", len(got))
 	}
 }
 
-func TestRecipientsForPatientNotice_MinorPhoneFamily(t *testing.T) {
+func TestRecipientsForPatientNotice_PhoneFamilyAndMutualForbid(t *testing.T) {
 	st, err := storage.New(":memory:")
 	if err != nil {
 		t.Fatalf("check=1 storage_class=%t", err != nil)
@@ -88,27 +86,43 @@ func TestRecipientsForPatientNotice_MinorPhoneFamily(t *testing.T) {
 	if err := st.LinkVerified(7, 100, "79990000000", "Adult", now); err != nil {
 		t.Fatalf("check=2 link_class=%t", err != nil)
 	}
+	if err := st.LinkVerified(8, 102, "79990000000", "OtherAdult", now); err != nil {
+		t.Fatalf("check=3 link_class=%t", err != nil)
+	}
 	users, err := RecipientsForPatientNotice(st, 101, "79990000000", true)
 	if err != nil {
-		t.Fatalf("check=3 recip_class=%t", err != nil)
+		t.Fatalf("check=4 recip_class=%t", err != nil)
 	}
-	if len(users) != 1 || users[0].UserID != 7 {
-		t.Fatalf("check=4 minor_n=%d", len(users))
+	if len(users) != 2 {
+		t.Fatalf("check=5 minor_phone_family n=%d", len(users))
 	}
+	// Orphan adult on phone → phone family may receive.
+	users, err = RecipientsForPatientNotice(st, 103, "79990000000", false)
+	if err != nil {
+		t.Fatalf("check=6 orphan_recip_class=%t", err != nil)
+	}
+	if len(users) != 2 {
+		t.Fatalf("check=7 orphan_phone_family n=%d", len(users))
+	}
+	// Adult claimed by independent MAX user → mutual-forbid for the other phone user.
 	users, err = RecipientsForPatientNotice(st, 102, "79990000000", false)
 	if err != nil {
-		t.Fatalf("check=5 adult_recip_class=%t", err != nil)
+		t.Fatalf("check=8 claimed_recip_class=%t", err != nil)
 	}
-	if len(users) != 0 {
-		t.Fatalf("check=6 adult_phone_leak n=%d", len(users))
+	if len(users) != 1 || users[0].UserID != 8 {
+		t.Fatalf("check=9 mutual_forbid n=%d", len(users))
 	}
 	ok, err := st.CanReceivePatientNotice(7, 101, "79990000000", true)
 	if err != nil || !ok {
-		t.Fatalf("check=7 can_receive_minor ok=%t err_class=%t", ok, err != nil)
+		t.Fatalf("check=10 can_receive_minor ok=%t err_class=%t", ok, err != nil)
 	}
 	ok, err = st.CanReceivePatientNotice(7, 102, "79990000000", false)
 	if err != nil || ok {
-		t.Fatalf("check=8 can_receive_adult ok=%t err_class=%t", ok, err != nil)
+		t.Fatalf("check=11 can_receive_claimed ok=%t err_class=%t", ok, err != nil)
+	}
+	ok, err = st.CanReceivePatientNotice(7, 103, "79990000000", false)
+	if err != nil || !ok {
+		t.Fatalf("check=12 can_receive_orphan ok=%t err_class=%t", ok, err != nil)
 	}
 }
 
