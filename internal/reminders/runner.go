@@ -156,10 +156,6 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			if sent {
 				continue
 			}
-			if r.Policy != nil && r.Policy.Ready() && PatientNotificationsDisabled(appt.PatientID, r.Policy.NotificationsDisabledIDs()) {
-				log.Printf("skip planning=%d patient=%d reason=notifications_disabled", appt.PlanningID, appt.PatientID)
-				return
-			}
 			linked, err := r.Storage.CanReceivePatientNotice(u.UserID, appt.PatientID, appt.PatientPhone, patientIsMinor)
 			if err != nil {
 				log.Printf("reminders: class=storage_error op=CanReceive user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
@@ -182,11 +178,7 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 				log.Printf("skip planning=%d patient=%d reason=excluded_service", appt.PlanningID, appt.PatientID)
 				continue
 			}
-			// Fresh policy + recipient rights from live booking — not the initial DueReminders snapshot.
-			if r.Policy != nil && r.Policy.Ready() && PatientNotificationsDisabled(live.PatientID, r.Policy.NotificationsDisabledIDs()) {
-				log.Printf("skip planning=%d patient=%d reason=notifications_disabled", live.PlanningID, live.PatientID)
-				continue
-			}
+			// Fresh recipient rights from live booking (may SearchByPhone) — not the DueReminders snapshot.
 			liveMinor := LookupConfirmedMinor(ctx, r.Gateway, live.PatientPhone, live.PatientID, now)
 			okRecv, err := r.Storage.CanReceivePatientNotice(u.UserID, live.PatientID, live.PatientPhone, liveMinor)
 			if err != nil {
@@ -195,6 +187,11 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			}
 			if !okRecv {
 				log.Printf("skip planning=%d user=%d reason=recipient_stale", live.PlanningID, u.UserID)
+				continue
+			}
+			// Final notifications_disabled gate: after all network/search/recipient checks, immediately before send.
+			if r.Policy != nil && r.Policy.Ready() && PatientNotificationsDisabled(live.PatientID, r.Policy.NotificationsDisabledIDs()) {
+				log.Printf("skip planning=%d patient=%d reason=notifications_disabled", live.PlanningID, live.PatientID)
 				continue
 			}
 			if err := r.Messenger.SendToUser(ctx, u.UserID, text, appt.PlanningID, appt.ApptVersion); err != nil {

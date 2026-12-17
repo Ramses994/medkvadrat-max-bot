@@ -14,7 +14,8 @@ type PhoneSearcher interface {
 	SearchByPhone(ctx context.Context, phone string) ([]gateway.Patient, error)
 }
 
-// parseBirthDateStrict parses YYYY-MM-DD in loc. Rejects empty, short, and unparseable values.
+// parseBirthDateStrict parses YYYY-MM-DD in loc. Rejects empty, short, unparseable values,
+// and any non-empty trailing garbage after a valid date prefix (e.g. "2015-01-01X").
 func parseBirthDateStrict(birth string, loc *time.Location) (time.Time, bool) {
 	birth = strings.TrimSpace(birth)
 	if len(birth) < 10 {
@@ -23,7 +24,11 @@ func parseBirthDateStrict(birth string, loc *time.Location) (time.Time, bool) {
 	if loc == nil {
 		loc = time.UTC
 	}
-	born, err := time.ParseInLocation("2006-01-02", birth[:10], loc)
+	prefix := birth[:10]
+	if len(birth) > 10 {
+		return time.Time{}, false
+	}
+	born, err := time.ParseInLocation("2006-01-02", prefix, loc)
 	if err != nil {
 		return time.Time{}, false
 	}

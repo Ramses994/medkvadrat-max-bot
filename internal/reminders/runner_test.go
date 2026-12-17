@@ -3,10 +3,14 @@ package reminders
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/gateway"
+	"github.com/medkvadrat/medkvadrat-max-bot/internal/policy"
 	"github.com/medkvadrat/medkvadrat-max-bot/internal/storage"
 )
 
@@ -19,6 +23,7 @@ type fakeDueGateway struct {
 	lastPatients []int64
 	onBooking    func(id int64, row gateway.DueReminder) gateway.DueReminder
 	byPhone      map[string][]gateway.Patient
+	onSearch     func(phone string)
 }
 
 func (f *fakeDueGateway) DueReminders(ctx context.Context, from, to time.Time, patientIDs []int64) ([]gateway.DueReminder, error) {
@@ -47,6 +52,9 @@ func (f *fakeDueGateway) BookingByPlanningID(_ context.Context, planningID int64
 }
 
 func (f *fakeDueGateway) SearchByPhone(_ context.Context, phone string) ([]gateway.Patient, error) {
+	if f.onSearch != nil {
+		f.onSearch(phone)
+	}
 	if f.byPhone == nil {
 		return nil, nil
 	}
@@ -338,5 +346,61 @@ func TestProcessOne_LiveRecipientRecheckBlocksStalePhoneFamily(t *testing.T) {
 	r.Tick(context.Background())
 	if len(msg.sent) != 0 {
 		t.Fatalf("check=3 live_recheck_must_block sent_n=%d", len(msg.sent))
+	}
+}
+
+func TestProcessOne_NotificationsDisabledAppearsDuringLiveSearch(t *testing.T) {
+	store, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer store.Close()
+	if err := store.LinkVerified(7, 6789, "79991234567", "A", time.Now()); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+
+	var disabled atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if disabled.Load() {
+			_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[6789],"reminder_allowlist":[6789],"notifications_disabled":[6789],"revoked_patients":[]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"data":{"bot_link_allowlist":[6789],"reminder_allowlist":[6789],"notifications_disabled":[],"revoked_patients":[]}}`))
+	}))
+	defer srv.Close()
+	mgr := policy.NewManager(gateway.New(srv.URL, "t"), store, []int64{6789}, []int64{6789}, false)
+	mgr.SyncOnce(context.Background())
+	if !mgr.Ready() || len(mgr.NotificationsDisabledIDs()) != 0 {
+		t.Fatalf("check=3 ready=%t disabled_n=%d", mgr.Ready(), len(mgr.NotificationsDisabledIDs()))
+	}
+
+	one := 1
+	row := gateway.DueReminder{
+		PlanningID: 66, PatientID: 6789, PatientPhone: "79991234567",
+		MessengerNotify: &one, BotConsentService: "active",
+		Service: "Терапия", DateConsultation: "2026-06-24 10:30", ApptVersion: "v1",
+	}
+	gw := &fakeDueGateway{
+		rows: []gateway.DueReminder{row},
+		byPhone: map[string][]gateway.Patient{
+			"79991234567": {{PatientID: 6789, BirthDate: "1990-01-01"}},
+		},
+		onSearch: func(string) {
+			disabled.Store(true)
+			mgr.SyncOnce(context.Background())
+		},
+	}
+	msg := &fakeMessenger{}
+	r := &Runner{
+		Gateway: gw, Storage: store, Messenger: msg, Policy: mgr,
+		LinkAllowlist: []int64{6789}, Allowlist: []int64{6789},
+		Now: func() time.Time { return msk(2026, time.June, 21, 10, 30) },
+	}
+	r.Tick(context.Background())
+	if len(msg.sent) != 0 {
+		t.Fatalf("check=4 disabled_during_search sent_n=%d", len(msg.sent))
+	}
+	if !PatientNotificationsDisabled(6789, mgr.NotificationsDisabledIDs()) {
+		t.Fatal("check=5 policy_not_updated")
 	}
 }

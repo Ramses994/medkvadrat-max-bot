@@ -30,6 +30,8 @@ func TestIsConfirmedMinor_RejectsBadAndFuture(t *testing.T) {
 		{name: "empty", birth: "", want: false},
 		{name: "garbage", birth: "not-a-date", want: false},
 		{name: "partial", birth: "2010-13", want: false},
+		{name: "trailing", birth: "2015-01-01X", want: false},
+		{name: "trailing_space_time", birth: "2015-01-01T00:00:00", want: false},
 		{name: "future", birth: "2025-01-01", want: false},
 		{name: "today", birth: "2024-06-15", want: true},
 		{name: "age17", birth: "2006-06-16", want: true},
