@@ -167,20 +167,52 @@ func filterAdults(today time.Time, patients []gateway.Patient) []gateway.Patient
 	return out
 }
 
-func adult(birth string, today time.Time) bool {
+// countHiddenByAge splits non-adult cards into confirmed minors vs unparseable/unknown age.
+// Both stay excluded from the self-link chooser.
+func countHiddenByAge(today time.Time, patients []gateway.Patient) (minors, unknownAge int) {
+	for _, p := range patients {
+		switch birthAgeClass(p.BirthDate, today) {
+		case birthAgeAdult:
+			continue
+		case birthAgeMinor:
+			minors++
+		default:
+			unknownAge++
+		}
+	}
+	return minors, unknownAge
+}
+
+const (
+	birthAgeAdult   = "adult"
+	birthAgeMinor   = "minor"
+	birthAgeUnknown = "unknown"
+)
+
+func birthAgeClass(birth string, today time.Time) string {
 	birth = strings.TrimSpace(birth)
 	if len(birth) < 10 {
-		return false
+		return birthAgeUnknown
 	}
 	born, err := time.ParseInLocation("2006-01-02", birth[:10], today.Location())
 	if err != nil {
-		return false
+		return birthAgeUnknown
 	}
 	age := today.Year() - born.Year()
 	if today.Month() < born.Month() || (today.Month() == born.Month() && today.Day() < born.Day()) {
 		age--
 	}
-	return age >= 18
+	if age < 0 {
+		return birthAgeUnknown
+	}
+	if age >= 18 {
+		return birthAgeAdult
+	}
+	return birthAgeMinor
+}
+
+func adult(birth string, today time.Time) bool {
+	return birthAgeClass(birth, today) == birthAgeAdult
 }
 
 func profileLabel(full, birth string) string {

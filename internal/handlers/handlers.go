@@ -237,9 +237,10 @@ func (h *Handler) handleAuthentication(ctx context.Context, chatID, userID int64
 
 	allAdults := filterAdults(h.today(), found)
 	adults := filterAllowedPatients(h.effectiveLinkAllow(), allAdults)
-	// Minors stay out of the self-link chooser (family notices use the adult binding).
-	log.Printf("link attempt user=%d found=%d adults=%d allowed_adults=%d minors_hidden=%d",
-		userID, len(found), len(allAdults), len(adults), len(found)-len(allAdults))
+	minorsHidden, unknownAgeHidden := countHiddenByAge(h.today(), found)
+	// Minors / unknown age stay out of the self-link chooser (family notices use the adult binding).
+	log.Printf("link attempt user=%d found=%d adults=%d allowed_adults=%d minors_hidden=%d unknown_age_hidden=%d",
+		userID, len(found), len(allAdults), len(adults), minorsHidden, unknownAgeHidden)
 	if len(found) == 0 {
 		h.logLink(userID, 0, "no_patient")
 		return h.max.SendMessage(ctx, chatID, contactNotFound)
