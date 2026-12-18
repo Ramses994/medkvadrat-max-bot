@@ -134,7 +134,13 @@ func (r *Runner) Tick(ctx context.Context) {
 				log.Printf("booking notice skipped planning=%d patient=%d reason=excluded_service", row.PlanningID, row.PatientID)
 				continue
 			}
-			patientIsMinor := reminders.LookupConfirmedMinor(ctx, r.Gateway, row.PatientPhone, row.PatientID, now)
+			patientIsMinor, err := reminders.LookupConfirmedMinor(ctx, r.Gateway, row.PatientPhone, row.PatientID, now)
+			if err != nil {
+				log.Printf("booking notice: class=receive_error op=LookupConfirmedMinor patient_id=%d", row.PatientID)
+				// Keep the NewBookings cursor on the last committed page so this planning is retried.
+				r.flushOutbox(ctx, now)
+				return
+			}
 			users, err := reminders.RecipientsForPatientNotice(ctx, r.Gateway, r.Storage, row.PatientID, row.PatientPhone, patientIsMinor)
 			if err != nil {
 				log.Printf("booking notice: class=receive_error op=RecipientsForPatientNotice patient_id=%d", row.PatientID)
@@ -253,7 +259,10 @@ func (r *Runner) canReceive(ctx context.Context, userID, patientID int64, patien
 	if r.Linked != nil {
 		return r.Linked(userID, patientID)
 	}
-	minor := reminders.LookupConfirmedMinor(ctx, r.Gateway, patientPhone, patientID, now)
+	minor, err := reminders.LookupConfirmedMinor(ctx, r.Gateway, patientPhone, patientID, now)
+	if err != nil {
+		return false, err
+	}
 	return reminders.CanReceivePatientNotice(ctx, r.Gateway, r.Storage, userID, patientID, patientPhone, minor, r.disabledIDs())
 }
 

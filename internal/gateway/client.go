@@ -44,6 +44,9 @@ type Patient struct {
 	FullName  string `json:"full_name"`
 	Phone     string `json:"phone"`
 	BirthDate string `json:"birth_date"`
+	// Phones are normalized unique contact numbers from the card (MOBIL, TEL, RAB).
+	// Do not log them.
+	Phones []string `json:"phones,omitempty"`
 }
 
 // PatientOnPhone reports whether patientID is in a SearchByPhone result.

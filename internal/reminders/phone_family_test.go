@@ -330,6 +330,89 @@ func TestExpandAudienceByPhone_SearchError(t *testing.T) {
 	}
 }
 
+func TestLookupConfirmedMinor_SearchErrorAndResults(t *testing.T) {
+	now := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	_, err := LookupConfirmedMinor(context.Background(), failPhoneSearch{}, "79990000000", 101, now)
+	if err == nil {
+		t.Fatal("check=1 search_error")
+	}
+	search := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
+		"79990000000": {
+			{PatientID: 100, BirthDate: "1990-01-01"},
+			{PatientID: 101, BirthDate: "2015-01-01"},
+		},
+	}}
+	minor, err := LookupConfirmedMinor(context.Background(), search, "79990000000", 999, now)
+	if err != nil || minor {
+		t.Fatalf("check=2 missing minor=%t err_class=%t", minor, err != nil)
+	}
+	minor, err = LookupConfirmedMinor(context.Background(), search, "79990000000", 100, now)
+	if err != nil || minor {
+		t.Fatalf("check=3 adult minor=%t err_class=%t", minor, err != nil)
+	}
+	minor, err = LookupConfirmedMinor(context.Background(), search, "79990000000", 101, now)
+	if err != nil || !minor {
+		t.Fatalf("check=4 child minor=%t err_class=%t", minor, err != nil)
+	}
+}
+
+func TestSecondaryContactPhones_ParentOnExtraAndSiblingExpand(t *testing.T) {
+	const phoneA = "79990000011"
+	const phoneB = "79990000022"
+	now := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	st, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer st.Close()
+	if err := st.LinkVerified(7, 100, phoneB, "Adult", now); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	child := gateway.Patient{PatientID: 101, BirthDate: "2015-01-01", Phones: []string{phoneA, phoneB}}
+	parent := gateway.Patient{PatientID: 100, BirthDate: "1990-01-01", Phones: []string{phoneA, phoneB}}
+	search := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
+		phoneA: {child},
+		phoneB: {parent, child},
+	}}
+	users, err := RecipientsForPatientNotice(context.Background(), search, st, 101, phoneA, true)
+	if err != nil {
+		t.Fatalf("check=3 recip_class=%t", err != nil)
+	}
+	if len(users) != 1 || users[0].UserID != 7 {
+		t.Fatalf("check=4 parent_on_secondary n=%d", len(users))
+	}
+	ok, err := CanReceivePatientNotice(context.Background(), search, st, 7, 101, phoneA, true, nil)
+	if err != nil || !ok {
+		t.Fatalf("check=5 parent_can_receive ok=%t err_class=%t", ok, err != nil)
+	}
+
+	expandStore, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=6 storage_class=%t", err != nil)
+	}
+	defer expandStore.Close()
+	if err := expandStore.LinkVerified(7, 100, phoneA, "Adult", now); err != nil {
+		t.Fatalf("check=7 link_class=%t", err != nil)
+	}
+	source := gateway.Patient{PatientID: 100, BirthDate: "1990-01-01", Phones: []string{phoneA, phoneB}}
+	sibling := gateway.Patient{PatientID: 102, BirthDate: "2016-02-02", Phones: []string{phoneB}}
+	expandSearch := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
+		phoneA: {source},
+		phoneB: {source, sibling},
+	}}
+	got, err := ExpandAudienceByPhone(context.Background(), expandSearch, expandStore, []int64{100}, now)
+	if err != nil {
+		t.Fatalf("check=8 expand_class=%t", err != nil)
+	}
+	seen := map[int64]bool{}
+	for _, id := range got {
+		seen[id] = true
+	}
+	if !seen[100] || !seen[102] || len(got) != 2 {
+		t.Fatalf("check=9 sibling_via_secondary n=%d", len(got))
+	}
+}
+
 func TestFilterDisabledPatients_Priority(t *testing.T) {
 	got := FilterDisabledPatients([]int64{100, 101, 102}, []int64{101})
 	if len(got) != 2 || PatientNotificationsDisabled(101, []int64{101}) != true {

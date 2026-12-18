@@ -125,7 +125,11 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 		return
 	}
 
-	patientIsMinor := LookupConfirmedMinor(ctx, r.Gateway, appt.PatientPhone, appt.PatientID, now)
+	patientIsMinor, err := LookupConfirmedMinor(ctx, r.Gateway, appt.PatientPhone, appt.PatientID, now)
+	if err != nil {
+		log.Printf("reminders: class=receive_error op=LookupConfirmedMinor patient_id=%d", appt.PatientID)
+		return
+	}
 	users, err := RecipientsForPatientNotice(ctx, r.Gateway, r.Storage, appt.PatientID, appt.PatientPhone, patientIsMinor)
 	if err != nil {
 		log.Printf("reminders: class=receive_error op=RecipientsForPatientNotice patient_id=%d", appt.PatientID)
@@ -180,7 +184,11 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 				continue
 			}
 			// Fresh recipient rights from live booking, including direct-link phone membership.
-			liveMinor := LookupConfirmedMinor(ctx, r.Gateway, live.PatientPhone, live.PatientID, now)
+			liveMinor, err := LookupConfirmedMinor(ctx, r.Gateway, live.PatientPhone, live.PatientID, now)
+			if err != nil {
+				log.Printf("reminders: class=receive_error op=LookupConfirmedMinor planning_id=%d user_id=%d", live.PlanningID, u.UserID)
+				continue
+			}
 			okRecv, err := CanReceivePatientNotice(ctx, r.Gateway, r.Storage, u.UserID, live.PatientID, live.PatientPhone, liveMinor, r.disabledIDs())
 			if err != nil {
 				log.Printf("reminders: class=receive_error op=CanReceiveLive user_id=%d planning_id=%d", u.UserID, live.PlanningID)

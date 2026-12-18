@@ -87,8 +87,72 @@ func phoneMembership(ctx context.Context, search PhoneSearcher, phone string) (p
 	return gateway.PhoneMembership(ctx, search, phone)
 }
 
+// phoneCache remembers successful SearchByPhone results for one resolution.
+type phoneCache struct {
+	ctx    context.Context
+	search PhoneSearcher
+	loaded map[string][]gateway.Patient
+	known  map[string]struct{}
+}
+
+func newPhoneCache(ctx context.Context, search PhoneSearcher) *phoneCache {
+	return &phoneCache{
+		ctx:    ctx,
+		search: search,
+		loaded: map[string][]gateway.Patient{},
+		known:  map[string]struct{}{},
+	}
+}
+
+func (c *phoneCache) get(phone string) ([]gateway.Patient, bool, error) {
+	phone = strings.TrimSpace(phone)
+	if phone == "" {
+		return nil, false, nil
+	}
+	if _, ok := c.known[phone]; ok {
+		return c.loaded[phone], true, nil
+	}
+	pats, ok, err := phoneMembership(c.ctx, c.search, phone)
+	if err != nil || !ok {
+		return pats, ok, err
+	}
+	c.known[phone] = struct{}{}
+	c.loaded[phone] = pats
+	return pats, true, nil
+}
+
+// cardPhones is the appointment phone plus extra normalized numbers on that card.
+// The appointment phone stays first so the existing membership check runs before extras.
+func cardPhones(pats []gateway.Patient, patientID int64, appointmentPhone string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(phone string) {
+		phone = strings.TrimSpace(phone)
+		if phone == "" {
+			return
+		}
+		if _, ok := seen[phone]; ok {
+			return
+		}
+		seen[phone] = struct{}{}
+		out = append(out, phone)
+	}
+	add(appointmentPhone)
+	for _, p := range pats {
+		if int64(p.PatientID) != patientID {
+			continue
+		}
+		for _, phone := range p.Phones {
+			add(phone)
+		}
+	}
+	return out
+}
+
 // ExpandAudienceByPhone adds every MIS card that shares a verified contact phone
 // with a base audience member whose source card is still in that SearchByPhone set.
+// Extra Phones on that source card are searched too, so a family card that shares
+// only a secondary field is included. IDs are deduped.
 // A base card missing from a successful search is dropped and does not expand family.
 // A SearchByPhone error is returned so the scheduler retries the tick; base IDs are
 // not kept as a successful audience.
@@ -111,8 +175,7 @@ func ExpandAudienceByPhone(ctx context.Context, search PhoneSearcher, store *sto
 		seen[id] = struct{}{}
 		out = append(out, id)
 	}
-	loaded := map[string][]gateway.Patient{}
-	searched := map[string]struct{}{}
+	cache := newPhoneCache(ctx, search)
 	for _, id := range base {
 		users, err := store.UsersByPatientID(id)
 		if err != nil {
@@ -126,23 +189,34 @@ func ExpandAudienceByPhone(ctx context.Context, search PhoneSearcher, store *sto
 			if phone == "" {
 				continue
 			}
-			if _, done := searched[phone]; !done {
-				searched[phone] = struct{}{}
-				pats, ok, serr := phoneMembership(ctx, search, phone)
-				if serr != nil {
-					log.Printf("phone family: class=gateway_error op=SearchByPhone")
-					return nil, serr
-				}
-				if ok {
-					loaded[phone] = pats
-				}
+			pats, ok, serr := cache.get(phone)
+			if serr != nil {
+				log.Printf("phone family: class=gateway_error op=SearchByPhone")
+				return nil, serr
 			}
-			pats := loaded[phone]
-			if !gateway.PatientOnPhone(pats, id) {
+			if !ok || !gateway.PatientOnPhone(pats, id) {
 				continue
 			}
 			for _, p := range pats {
 				add(int64(p.PatientID))
+			}
+			for _, p := range pats {
+				if int64(p.PatientID) != id {
+					continue
+				}
+				for _, extra := range p.Phones {
+					extraPats, eok, eerr := cache.get(extra)
+					if eerr != nil {
+						log.Printf("phone family: class=gateway_error op=SearchByPhone")
+						return nil, eerr
+					}
+					if !eok {
+						continue
+					}
+					for _, ep := range extraPats {
+						add(int64(ep.PatientID))
+					}
+				}
 			}
 		}
 	}
@@ -150,27 +224,31 @@ func ExpandAudienceByPhone(ctx context.Context, search PhoneSearcher, store *sto
 }
 
 // LookupConfirmedMinor reports whether patientID on phone is a confirmed minor via MIS search.
-func LookupConfirmedMinor(ctx context.Context, search PhoneSearcher, phone string, patientID int64, now time.Time) bool {
+// A SearchByPhone error is returned so callers retry. A missing card or a non-minor birth is (false, nil).
+func LookupConfirmedMinor(ctx context.Context, search PhoneSearcher, phone string, patientID int64, now time.Time) (bool, error) {
 	if search == nil || patientID <= 0 {
-		return false
+		return false, nil
 	}
 	phone = strings.TrimSpace(phone)
 	if phone == "" {
-		return false
+		return false, nil
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	pats, err := search.SearchByPhone(ctx, phone)
+	pats, ok, err := phoneMembership(ctx, search, phone)
 	if err != nil {
-		return false
+		return false, err
+	}
+	if !ok {
+		return false, nil
 	}
 	for _, p := range pats {
 		if int64(p.PatientID) == patientID {
-			return IsConfirmedMinor(p.BirthDate, now)
+			return IsConfirmedMinor(p.BirthDate, now), nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // CanReceivePatientNotice is the receive choke point for notices and reminders.
@@ -178,8 +256,9 @@ func LookupConfirmedMinor(ctx context.Context, search PhoneSearcher, phone strin
 // not verified, or when phone membership fails. Callers pass the same disabled
 // list the schedulers use before send.
 // Direct bindings require a live verified link and the target card on the link phone.
-// Family delivery requires that verified source card and the target card together
-// in one SearchByPhone result, then minor / orphan / mutual-forbid rules.
+// Family delivery requires the verified source card and the target card together
+// in one SearchByPhone result — the appointment phone, or another number listed
+// on the target card — then minor / orphan / mutual-forbid rules.
 // A search error is returned so callers retry without sending.
 func CanReceivePatientNotice(ctx context.Context, search PhoneSearcher, store *storage.Storage, userID, patientID int64, patientPhone string, patientIsMinor bool, disabled []int64) (bool, error) {
 	if store == nil || userID <= 0 || patientID <= 0 {
@@ -206,22 +285,33 @@ func CanReceivePatientNotice(ctx context.Context, search PhoneSearcher, store *s
 		return true, nil
 	}
 	phone := strings.TrimSpace(patientPhone)
-	pats, ok, serr := phoneMembership(ctx, search, phone)
+	cache := newPhoneCache(ctx, search)
+	pats, ok, serr := cache.get(phone)
 	if serr != nil {
 		return false, serr
 	}
-	if !ok || !gateway.PatientOnPhone(pats, link.PatientID) || !gateway.PatientOnPhone(pats, patientID) {
+	if !ok || !gateway.PatientOnPhone(pats, patientID) {
 		return false, nil
 	}
-	return store.CanReceivePatientNotice(userID, patientID, phone, patientIsMinor)
+	for _, ph := range cardPhones(pats, patientID, phone) {
+		member, mok, merr := cache.get(ph)
+		if merr != nil {
+			return false, merr
+		}
+		if !mok || !gateway.PatientOnPhone(member, link.PatientID) || !gateway.PatientOnPhone(member, patientID) {
+			continue
+		}
+		return store.CanReceivePatientNotice(userID, patientID, ph, patientIsMinor)
+	}
+	return false, nil
 }
 
 // RecipientsForPatientNotice returns users allowed to receive notices for the card.
 // Direct verified links qualify only when SearchByPhone on the link phone still
 // returns the card. Phone-verified users also qualify for confirmed minors and for
 // adults that have no verified MAX link of their own (orphan family card), when
-// the appointment-phone SearchByPhone result still contains both the target card
-// and that user's verified source card.
+// the appointment-phone SearchByPhone result, or a search of another number listed
+// on that card, still contains both the target card and that user's verified source card.
 // Adults claimed by another independent MAX binding stay mutual-forbid.
 func RecipientsForPatientNotice(ctx context.Context, search PhoneSearcher, store *storage.Storage, patientID int64, patientPhone string, patientIsMinor bool) ([]storage.UserLink, error) {
 	if store == nil || patientID <= 0 {
@@ -246,20 +336,30 @@ func RecipientsForPatientNotice(ctx context.Context, search PhoneSearcher, store
 	phoneFamily := patientIsMinor || len(direct) == 0
 	phone := strings.TrimSpace(patientPhone)
 	if phoneFamily && phone != "" {
-		pats, ok, serr := phoneMembership(ctx, search, phone)
+		cache := newPhoneCache(ctx, search)
+		pats, ok, serr := cache.get(phone)
 		if serr != nil {
 			return nil, serr
 		}
 		if ok && gateway.PatientOnPhone(pats, patientID) {
-			byPhone, err := store.VerifiedUsersByPhone(phone)
-			if err != nil {
-				return nil, err
-			}
-			for _, u := range byPhone {
-				if !u.Verified() || !gateway.PatientOnPhone(pats, u.PatientID) {
+			for _, ph := range cardPhones(pats, patientID, phone) {
+				member, mok, merr := cache.get(ph)
+				if merr != nil {
+					return nil, merr
+				}
+				if !mok || !gateway.PatientOnPhone(member, patientID) {
 					continue
 				}
-				byUser[u.UserID] = u
+				byPhone, err := store.VerifiedUsersByPhone(ph)
+				if err != nil {
+					return nil, err
+				}
+				for _, u := range byPhone {
+					if !u.Verified() || !gateway.PatientOnPhone(member, u.PatientID) {
+						continue
+					}
+					byUser[u.UserID] = u
+				}
 			}
 		}
 	}
