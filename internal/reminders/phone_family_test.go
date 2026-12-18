@@ -413,9 +413,147 @@ func TestSecondaryContactPhones_ParentOnExtraAndSiblingExpand(t *testing.T) {
 	}
 }
 
+func TestCanReceivePatientNotice_MultipleSharedContactsConfirmedLast(t *testing.T) {
+	const phoneA = "79990000031"
+	const phoneB = "79990000032"
+	const phoneC = "79990000033"
+	now := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	st, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer st.Close()
+	// User confirmed on the last shared contact only.
+	if err := st.LinkVerified(7, 100, phoneC, "Adult", now); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	child := gateway.Patient{PatientID: 101, BirthDate: "2015-01-01", Phones: []string{phoneA, phoneB, phoneC}}
+	parent := gateway.Patient{PatientID: 100, BirthDate: "1990-01-01", Phones: []string{phoneA, phoneB, phoneC}}
+	// Appointment phone is first; searches for A/B omit the confirmed parent link phone.
+	search := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
+		phoneA: {child, parent},
+		phoneB: {child, parent},
+		phoneC: {child, parent},
+	}}
+	ok, err := CanReceivePatientNotice(context.Background(), search, st, 7, 101, phoneA, true, nil)
+	if err != nil || !ok {
+		t.Fatalf("check=3 three_shared_last ok=%t err_class=%t", ok, err != nil)
+	}
+
+	// Two shared contacts: confirmed on second; appointment lists first first.
+	st2, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=4 storage_class=%t", err != nil)
+	}
+	defer st2.Close()
+	if err := st2.LinkVerified(8, 100, phoneB, "Adult", now); err != nil {
+		t.Fatalf("check=5 link_class=%t", err != nil)
+	}
+	child2 := gateway.Patient{PatientID: 101, BirthDate: "2015-01-01", Phones: []string{phoneA, phoneB}}
+	parent2 := gateway.Patient{PatientID: 100, BirthDate: "1990-01-01", Phones: []string{phoneA, phoneB}}
+	search2 := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
+		phoneA: {child2, parent2},
+		phoneB: {child2, parent2},
+	}}
+	ok, err = CanReceivePatientNotice(context.Background(), search2, st2, 8, 101, phoneA, true, nil)
+	if err != nil || !ok {
+		t.Fatalf("check=6 two_shared_second ok=%t err_class=%t", ok, err != nil)
+	}
+}
+
+func TestCanReceivePatientNotice_SharedContactOrderPermutationOnce(t *testing.T) {
+	const phoneA = "79990000041"
+	const phoneB = "79990000042"
+	const phoneC = "79990000043"
+	now := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	orders := [][]string{
+		{phoneA, phoneB, phoneC},
+		{phoneC, phoneA, phoneB},
+		{phoneB, phoneC, phoneA},
+	}
+	for i, order := range orders {
+		st, err := storage.New(":memory:")
+		if err != nil {
+			t.Fatalf("check=%d storage_class=%t", i*10+1, err != nil)
+		}
+		if err := st.LinkVerified(7, 100, phoneB, "Adult", now); err != nil {
+			st.Close()
+			t.Fatalf("check=%d link_class=%t", i*10+2, err != nil)
+		}
+		child := gateway.Patient{PatientID: 101, BirthDate: "2015-01-01", Phones: order}
+		parent := gateway.Patient{PatientID: 100, BirthDate: "1990-01-01", Phones: order}
+		search := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
+			phoneA: {child, parent},
+			phoneB: {child, parent},
+			phoneC: {child, parent},
+		}}
+		ok, err := CanReceivePatientNotice(context.Background(), search, st, 7, 101, order[0], true, nil)
+		if err != nil || !ok {
+			st.Close()
+			t.Fatalf("check=%d perm_ok=%t err_class=%t", i*10+3, ok, err != nil)
+		}
+		users, err := RecipientsForPatientNotice(context.Background(), search, st, 101, order[0], true)
+		st.Close()
+		if err != nil {
+			t.Fatalf("check=%d recip_err_class=%t", i*10+4, err != nil)
+		}
+		if len(users) != 1 || users[0].UserID != 7 {
+			t.Fatalf("check=%d deliver_once n=%d", i*10+5, len(users))
+		}
+	}
+}
+
+func TestCanReceivePatientNotice_SharedContactSearchErrorTemporary(t *testing.T) {
+	const phoneA = "79990000051"
+	const phoneB = "79990000052"
+	now := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	st, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer st.Close()
+	if err := st.LinkVerified(7, 100, phoneB, "Adult", now); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	child := gateway.Patient{PatientID: 101, BirthDate: "2015-01-01", Phones: []string{phoneA, phoneB}}
+	parent := gateway.Patient{PatientID: 100, BirthDate: "1990-01-01", Phones: []string{phoneA, phoneB}}
+	search := &seqFailPhoneSearch{
+		ok: map[string][]gateway.Patient{
+			phoneA: {child, parent},
+		},
+		failPhone: phoneB,
+	}
+	ok, err := CanReceivePatientNotice(context.Background(), search, st, 7, 101, phoneA, true, nil)
+	if err == nil || ok {
+		t.Fatalf("check=3 temp_error ok=%t err_class=%t", ok, err != nil)
+	}
+}
+
+type seqFailPhoneSearch struct {
+	ok        map[string][]gateway.Patient
+	failPhone string
+}
+
+func (s *seqFailPhoneSearch) SearchByPhone(_ context.Context, phone string) ([]gateway.Patient, error) {
+	if phone == s.failPhone {
+		return nil, errors.New("down")
+	}
+	if s.ok == nil {
+		return nil, nil
+	}
+	return s.ok[phone], nil
+}
+
 func TestFilterDisabledPatients_Priority(t *testing.T) {
 	got := FilterDisabledPatients([]int64{100, 101, 102}, []int64{101})
 	if len(got) != 2 || PatientNotificationsDisabled(101, []int64{101}) != true {
+		t.Fatalf("check=1 n=%d", len(got))
+	}
+}
+
+func TestPreferConfirmedContact_OrdersBindingFirst(t *testing.T) {
+	got := preferConfirmedContact([]string{"a", "b", "c"}, "b")
+	if len(got) != 3 || got[0] != "b" || got[1] != "a" || got[2] != "c" {
 		t.Fatalf("check=1 n=%d", len(got))
 	}
 }

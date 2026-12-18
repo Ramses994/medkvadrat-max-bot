@@ -293,7 +293,10 @@ func CanReceivePatientNotice(ctx context.Context, search PhoneSearcher, store *s
 	if !ok || !gateway.PatientOnPhone(pats, patientID) {
 		return false, nil
 	}
-	for _, ph := range cardPhones(pats, patientID, phone) {
+	// Shared contacts between source and target may include numbers the user is not
+	// verified on. Prefer the confirmed binding phone, then keep trying other shared
+	// contacts on a negative membership result. Search errors stay temporary refusals.
+	for _, ph := range preferConfirmedContact(cardPhones(pats, patientID, phone), link.Phone) {
 		member, mok, merr := cache.get(ph)
 		if merr != nil {
 			return false, merr
@@ -301,9 +304,43 @@ func CanReceivePatientNotice(ctx context.Context, search PhoneSearcher, store *s
 		if !mok || !gateway.PatientOnPhone(member, link.PatientID) || !gateway.PatientOnPhone(member, patientID) {
 			continue
 		}
-		return store.CanReceivePatientNotice(userID, patientID, ph, patientIsMinor)
+		okRecv, rerr := store.CanReceivePatientNotice(userID, patientID, ph, patientIsMinor)
+		if rerr != nil {
+			return false, rerr
+		}
+		if okRecv {
+			return true, nil
+		}
 	}
 	return false, nil
+}
+
+// preferConfirmedContact puts the user's verified binding phone first when it is among
+// the shared card phones, so membership is checked against the confirmed contact before
+// other shared numbers that would fail IsVerifiedOnPhone.
+func preferConfirmedContact(phones []string, confirmed string) []string {
+	confirmed = strings.TrimSpace(confirmed)
+	if confirmed == "" || len(phones) < 2 {
+		return phones
+	}
+	out := make([]string, 0, len(phones))
+	seen := map[string]struct{}{}
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	add(confirmed)
+	for _, p := range phones {
+		add(p)
+	}
+	return out
 }
 
 // RecipientsForPatientNotice returns users allowed to receive notices for the card.
