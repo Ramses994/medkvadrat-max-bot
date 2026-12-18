@@ -43,6 +43,8 @@ func TestTick_ReadyTrue_NewBookingsHTTPError_NoRawLeakInLogs(t *testing.T) {
 		switch {
 		case strings.Contains(r.URL.Path, "/api/internal/pilot/bot-policy"):
 			_, _ = w.Write([]byte(policyOK))
+		case strings.Contains(r.URL.Path, "/api/patients/search"):
+			_, _ = w.Write([]byte(`{"success":true,"data":[{"patient_id":100,"birth_date":"1990-01-01"}]}`))
 		case strings.Contains(r.URL.Path, "/api/notifications/new-bookings"):
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(leakBody))

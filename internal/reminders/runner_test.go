@@ -25,6 +25,7 @@ type fakeDueGateway struct {
 	byPhone        map[string][]gateway.Patient
 	onSearch       func(phone string)
 	membershipGone bool
+	searchErr      error
 }
 
 func (f *fakeDueGateway) DueReminders(ctx context.Context, from, to time.Time, patientIDs []int64) ([]gateway.DueReminder, error) {
@@ -55,6 +56,9 @@ func (f *fakeDueGateway) BookingByPlanningID(_ context.Context, planningID int64
 func (f *fakeDueGateway) SearchByPhone(_ context.Context, phone string) ([]gateway.Patient, error) {
 	if f.onSearch != nil {
 		f.onSearch(phone)
+	}
+	if f.searchErr != nil {
+		return nil, f.searchErr
 	}
 	if f.membershipGone {
 		return []gateway.Patient{}, nil
@@ -490,5 +494,50 @@ func TestProcessOne_DirectBindingDeniedWhenCardLeavesPhone(t *testing.T) {
 	marked, markErr := store.WasReminderSent(77, "d3", 42)
 	if markErr != nil || marked {
 		t.Fatalf("check=4 marked=%t err_class=%t", marked, markErr != nil)
+	}
+}
+
+func TestTick_ExpandSearchErrorRetriesWithoutDuplicate(t *testing.T) {
+	store, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer store.Close()
+	if err := store.LinkVerified(7, 100, "79990000000", "A", time.Now()); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	one := 1
+	row := gateway.DueReminder{
+		PlanningID: 91, PatientID: 100, PatientPhone: "79990000000",
+		MessengerNotify: &one, BotConsentService: "active",
+		Service: "Терапия", DateConsultation: "2026-06-24 10:30", ApptVersion: "v1",
+	}
+	gw := &fakeDueGateway{
+		rows:      []gateway.DueReminder{row},
+		searchErr: errors.New("search down"),
+		byPhone: map[string][]gateway.Patient{
+			"79990000000": {{PatientID: 100, BirthDate: "1990-01-01"}},
+		},
+	}
+	msg := &fakeMessenger{}
+	r := &Runner{
+		Gateway: gw, Storage: store, Messenger: msg,
+		LinkAllowlist: []int64{100}, Allowlist: []int64{100},
+		Now: func() time.Time { return msk(2026, time.June, 21, 10, 30) },
+	}
+	r.Tick(context.Background())
+	marked, markErr := store.WasReminderSent(91, "d3", 7)
+	if markErr != nil || marked || len(msg.sent) != 0 {
+		t.Fatalf("check=3 marked=%t sent_n=%d err_class=%t", marked, len(msg.sent), markErr != nil)
+	}
+	gw.searchErr = nil
+	r.Tick(context.Background())
+	if len(msg.sent) != 1 {
+		t.Fatalf("check=4 retry_sent_n=%d", len(msg.sent))
+	}
+	r.Tick(context.Background())
+	marked, markErr = store.WasReminderSent(91, "d3", 7)
+	if markErr != nil || !marked || len(msg.sent) != 1 {
+		t.Fatalf("check=5 marked=%t sent_n=%d err_class=%t", marked, len(msg.sent), markErr != nil)
 	}
 }

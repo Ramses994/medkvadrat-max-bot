@@ -526,13 +526,13 @@ func (h *Handler) sendLinkedCards(ctx context.Context, chatID int64, link *stora
 	if link == nil || !link.Verified() {
 		return h.askContact(ctx, chatID, contactGreeting)
 	}
-	found, err := h.gateway.SearchByPhone(ctx, link.Phone)
+	found, ok, err := gateway.PhoneMembership(ctx, h.gateway, link.Phone)
 	if err != nil {
 		log.Printf("gateway.SearchByPhone user=%d class=gateway_error", link.UserID)
 		return h.max.SendMessage(ctx, chatID,
 			"Не удалось связаться с системой клиники. Попробуйте через минуту.")
 	}
-	if !gateway.PatientOnPhone(found, link.PatientID) {
+	if !ok || !gateway.PatientOnPhone(found, link.PatientID) {
 		log.Printf("cards membership user=%d class=phone_membership", link.UserID)
 		return h.askContact(ctx, chatID, cardsAccessRevoked)
 	}

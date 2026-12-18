@@ -154,22 +154,22 @@ func TestCanReceivePatientNotice_DirectFalseWhenCardLeavesPhone(t *testing.T) {
 	left := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
 		"79990000000": {{PatientID: 101, BirthDate: "2015-01-01"}},
 	}}
-	ok, err := CanReceivePatientNotice(context.Background(), left, st, 7, 100, "79990000000", false)
+	ok, err := CanReceivePatientNotice(context.Background(), left, st, 7, 100, "79990000000", false, nil)
 	if err != nil || ok {
 		t.Fatalf("check=3 direct_revoked ok=%t err_class=%t", ok, err != nil)
 	}
-	ok, err = CanReceivePatientNotice(context.Background(), left, st, 7, 101, "79990000000", true)
-	if err != nil || !ok {
-		t.Fatalf("check=4 family_still_on_phone ok=%t err_class=%t", ok, err != nil)
+	ok, err = CanReceivePatientNotice(context.Background(), left, st, 7, 101, "79990000000", true, nil)
+	if err != nil || ok {
+		t.Fatalf("check=4 family_source_left ok=%t err_class=%t", ok, err != nil)
 	}
 	missing := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
 		"79990000000": {{PatientID: 100, BirthDate: "1990-01-01"}},
 	}}
-	ok, err = CanReceivePatientNotice(context.Background(), missing, st, 7, 101, "79990000000", true)
+	ok, err = CanReceivePatientNotice(context.Background(), missing, st, 7, 101, "79990000000", true, nil)
 	if err != nil || ok {
 		t.Fatalf("check=5 family_revoked ok=%t err_class=%t", ok, err != nil)
 	}
-	ok, err = CanReceivePatientNotice(context.Background(), failPhoneSearch{}, st, 7, 100, "79990000000", false)
+	ok, err = CanReceivePatientNotice(context.Background(), failPhoneSearch{}, st, 7, 100, "79990000000", false, nil)
 	if ok || err == nil {
 		t.Fatalf("check=6 search_fail_closed ok=%t err_class=%t", ok, err != nil)
 	}
@@ -204,8 +204,8 @@ func TestExpandAudienceByPhone_DropsCardMissingFromSearch(t *testing.T) {
 	for _, id := range got {
 		seen[id] = true
 	}
-	if seen[100] || !seen[101] || len(got) != 1 {
-		t.Fatalf("check=4 dropped_source n=%d kept_source=%t kept_family=%t", len(got), seen[100], seen[101])
+	if len(got) != 0 || seen[100] || seen[101] {
+		t.Fatalf("check=4 no_expand_without_source n=%d", len(got))
 	}
 }
 
@@ -236,13 +236,97 @@ func TestRecipientsForPatientNotice_AlternatePhoneField(t *testing.T) {
 	if len(users) != 1 || users[0].UserID != 8 {
 		t.Fatalf("check=5 alt_phone n=%d", len(users))
 	}
-	ok, err := CanReceivePatientNotice(context.Background(), search, st, 8, 101, "79990000022", true)
+	ok, err := CanReceivePatientNotice(context.Background(), search, st, 8, 101, "79990000022", true, nil)
 	if err != nil || !ok {
 		t.Fatalf("check=6 alt_can_receive ok=%t err_class=%t", ok, err != nil)
 	}
-	ok, err = CanReceivePatientNotice(context.Background(), search, st, 7, 101, "79990000022", true)
+	ok, err = CanReceivePatientNotice(context.Background(), search, st, 7, 101, "79990000022", true, nil)
 	if err != nil || ok {
 		t.Fatalf("check=7 other_link_phone ok=%t err_class=%t", ok, err != nil)
+	}
+}
+
+func TestCanReceivePatientNotice_FamilyFalseWhenSourceLeavesPhone(t *testing.T) {
+	st, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer st.Close()
+	now := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	if err := st.LinkVerified(7, 100, "79990000000", "Adult", now); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	// Target remains listed; the verified source card does not.
+	left := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
+		"79990000000": {{PatientID: 101, BirthDate: "2015-01-01"}},
+	}}
+	ok, err := CanReceivePatientNotice(context.Background(), left, st, 7, 101, "79990000000", true, nil)
+	if err != nil || ok {
+		t.Fatalf("check=3 family_source_left ok=%t err_class=%t", ok, err != nil)
+	}
+	users, err := RecipientsForPatientNotice(context.Background(), left, st, 101, "79990000000", true)
+	if err != nil || len(users) != 0 {
+		n := 0
+		if users != nil {
+			n = len(users)
+		}
+		t.Fatalf("check=4 family_recipients n=%d err_class=%t", n, err != nil)
+	}
+	both := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
+		"79990000000": {
+			{PatientID: 100, BirthDate: "1990-01-01"},
+			{PatientID: 101, BirthDate: "2015-01-01"},
+		},
+	}}
+	ok, err = CanReceivePatientNotice(context.Background(), both, st, 7, 101, "79990000000", true, nil)
+	if err != nil || !ok {
+		t.Fatalf("check=5 family_same_set ok=%t err_class=%t", ok, err != nil)
+	}
+}
+
+func TestCanReceivePatientNotice_DisabledBlocksFamily(t *testing.T) {
+	st, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer st.Close()
+	now := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	if err := st.LinkVerified(7, 100, "79990000000", "Adult", now); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	search := &fakePhoneSearch{byPhone: map[string][]gateway.Patient{
+		"79990000000": {
+			{PatientID: 100, BirthDate: "1990-01-01"},
+			{PatientID: 101, BirthDate: "2015-01-01"},
+		},
+	}}
+	ok, err := CanReceivePatientNotice(context.Background(), search, st, 7, 101, "79990000000", true, []int64{101})
+	if err != nil || ok {
+		t.Fatalf("check=3 family_disabled ok=%t err_class=%t", ok, err != nil)
+	}
+	ok, err = CanReceivePatientNotice(context.Background(), search, st, 7, 100, "79990000000", false, []int64{100})
+	if err != nil || ok {
+		t.Fatalf("check=4 direct_disabled ok=%t err_class=%t", ok, err != nil)
+	}
+	ok, err = CanReceivePatientNotice(context.Background(), search, st, 7, 101, "79990000000", true, nil)
+	if err != nil || !ok {
+		t.Fatalf("check=5 family_allowed ok=%t err_class=%t", ok, err != nil)
+	}
+}
+
+func TestExpandAudienceByPhone_SearchError(t *testing.T) {
+	st, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer st.Close()
+	now := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	if err := st.LinkVerified(7, 100, "79990000000", "Adult", now); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	got, err := ExpandAudienceByPhone(context.Background(), failPhoneSearch{}, st, []int64{100}, now)
+	if err == nil || len(got) != 0 {
+		t.Fatalf("check=3 search_error n=%d err_class=%t", len(got), err != nil)
 	}
 }
 

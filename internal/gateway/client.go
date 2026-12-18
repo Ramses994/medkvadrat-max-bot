@@ -60,6 +60,27 @@ func PatientOnPhone(pats []Patient, patientID int64) bool {
 	return false
 }
 
+// PhoneSearcher resolves MIS cards that share a contact phone.
+type PhoneSearcher interface {
+	SearchByPhone(ctx context.Context, phone string) ([]Patient, error)
+}
+
+// PhoneMembership loads SearchByPhone for one contact phone.
+// ok is false when the phone is blank or the searcher is missing (fail closed).
+// A search error is returned so callers do not treat the card as still authorized.
+// Cards UI and notice delivery both use this helper with PatientOnPhone.
+func PhoneMembership(ctx context.Context, search PhoneSearcher, phone string) (pats []Patient, ok bool, err error) {
+	phone = strings.TrimSpace(phone)
+	if search == nil || phone == "" {
+		return nil, false, nil
+	}
+	pats, err = search.SearchByPhone(ctx, phone)
+	if err != nil {
+		return nil, false, err
+	}
+	return pats, true, nil
+}
+
 type LabResult struct {
 	Name    string `json:"name"`
 	Value   string `json:"value"`
