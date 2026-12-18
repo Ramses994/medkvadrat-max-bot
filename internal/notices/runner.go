@@ -134,9 +134,22 @@ func (r *Runner) Tick(ctx context.Context) {
 				log.Printf("booking notice skipped planning=%d patient=%d reason=excluded_service", row.PlanningID, row.PatientID)
 				continue
 			}
-			patientIsMinor := reminders.LookupConfirmedMinor(ctx, r.Gateway, row.PatientPhone, row.PatientID, now)
-			users, err := reminders.RecipientsForPatientNotice(r.Storage, row.PatientID, row.PatientPhone, patientIsMinor)
-			if err != nil || len(users) == 0 {
+			patientIsMinor, err := reminders.LookupConfirmedMinor(ctx, r.Gateway, row.PatientPhone, row.PatientID, now)
+			if err != nil {
+				log.Printf("booking notice: class=receive_error op=LookupConfirmedMinor patient_id=%d", row.PatientID)
+				// Keep the NewBookings cursor on the last committed page so this planning is retried.
+				r.flushOutbox(ctx, now)
+				return
+			}
+			users, err := reminders.RecipientsForPatientNotice(ctx, r.Gateway, r.Storage, row.PatientID, row.PatientPhone, patientIsMinor)
+			if err != nil {
+				log.Printf("booking notice: class=receive_error op=RecipientsForPatientNotice patient_id=%d", row.PatientID)
+				// Keep the NewBookings cursor on the last committed page so this planning is retried.
+				// Earlier outbox rows stay unique on (planning_id, user_id).
+				r.flushOutbox(ctx, now)
+				return
+			}
+			if len(users) == 0 {
 				continue
 			}
 			for _, u := range users {
@@ -246,8 +259,21 @@ func (r *Runner) canReceive(ctx context.Context, userID, patientID int64, patien
 	if r.Linked != nil {
 		return r.Linked(userID, patientID)
 	}
-	minor := reminders.LookupConfirmedMinor(ctx, r.Gateway, patientPhone, patientID, now)
-	return r.Storage.CanReceivePatientNotice(userID, patientID, patientPhone, minor)
+	minor, err := reminders.LookupConfirmedMinor(ctx, r.Gateway, patientPhone, patientID, now)
+	if err != nil {
+		return false, err
+	}
+	return reminders.CanReceivePatientNotice(ctx, r.Gateway, r.Storage, userID, patientID, patientPhone, minor, r.disabledIDs())
+}
+
+// disabledIDs is the notifications_disabled list once policy is ready.
+// CanReceivePatientNotice returns false for those patients; outboxRecheck still
+// records the drop reason before send.
+func (r *Runner) disabledIDs() []int64 {
+	if r == nil || r.Policy == nil || !r.Policy.Ready() {
+		return nil
+	}
+	return r.Policy.NotificationsDisabledIDs()
 }
 
 func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now time.Time, loc *time.Location) (reason string, retry bool, patientName string) {
@@ -268,7 +294,7 @@ func (r *Runner) outboxRecheck(ctx context.Context, it *storage.OutboxItem, now 
 	}
 	ok, err := r.canReceive(ctx, it.UserID, it.PatientID, live.PatientPhone, now)
 	if err != nil {
-		log.Printf("booking notice: class=storage_error op=CanReceive planning_id=%d user_id=%d", it.PlanningID, it.UserID)
+		log.Printf("booking notice: class=receive_error op=CanReceive planning_id=%d user_id=%d", it.PlanningID, it.UserID)
 		return "", true, ""
 	}
 	if !ok {

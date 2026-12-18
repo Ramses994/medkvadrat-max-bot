@@ -44,6 +44,44 @@ type Patient struct {
 	FullName  string `json:"full_name"`
 	Phone     string `json:"phone"`
 	BirthDate string `json:"birth_date"`
+	// Phones are normalized unique contact numbers from the card (MOBIL, TEL, RAB).
+	// Do not log them.
+	Phones []string `json:"phones,omitempty"`
+}
+
+// PatientOnPhone reports whether patientID is in a SearchByPhone result.
+// An empty or failed search is not membership; callers fail closed.
+func PatientOnPhone(pats []Patient, patientID int64) bool {
+	if patientID <= 0 {
+		return false
+	}
+	for _, p := range pats {
+		if int64(p.PatientID) == patientID {
+			return true
+		}
+	}
+	return false
+}
+
+// PhoneSearcher resolves MIS cards that share a contact phone.
+type PhoneSearcher interface {
+	SearchByPhone(ctx context.Context, phone string) ([]Patient, error)
+}
+
+// PhoneMembership loads SearchByPhone for one contact phone.
+// ok is false when the phone is blank or the searcher is missing (fail closed).
+// A search error is returned so callers do not treat the card as still authorized.
+// Cards UI and notice delivery both use this helper with PatientOnPhone.
+func PhoneMembership(ctx context.Context, search PhoneSearcher, phone string) (pats []Patient, ok bool, err error) {
+	phone = strings.TrimSpace(phone)
+	if search == nil || phone == "" {
+		return nil, false, nil
+	}
+	pats, err = search.SearchByPhone(ctx, phone)
+	if err != nil {
+		return nil, false, err
+	}
+	return pats, true, nil
 }
 
 type LabResult struct {

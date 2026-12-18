@@ -13,23 +13,28 @@ import (
 )
 
 const (
-	contactButton     = maxclient.ContactButtonText
-	contactGreeting   = "Здравствуйте! Я бот сети клиник МедКвадрат.\n\nЧтобы получать сообщения о записи, подтвердите свой номер кнопкой ниже.\n\nПосле привязки доступны команды «Помощь» /help — список возможностей, «Сменить номер»."
-	contactTypedPhone = "Чтобы подтвердить номер, нажмите кнопку „Поделиться контактом“ ниже"
-	contactNotOwn     = "Отправьте, пожалуйста, свой контакт кнопкой ниже"
-	contactNotFound   = "По этому номеру не нашли пациента. Обратитесь в регистратуру: +7 (499) 288-88-14"
-	helpButtonLabel   = "ПОМОЩЬ"
-	helpCallbackOpen  = "help:open"
-	helpText          = "Я бот сети клиник МедКвадрат.\n\n" +
-		"Привязка номера:\n" +
-		"• Отправьте контакт кнопкой „Поделиться контактом“ — бот свяжет MAX с вашей картой в клинике.\n" +
-		"• Если на один номер несколько взрослых карточек, выберите свой профиль по ФИО и году рождения.\n\n" +
-		"Команды:\n" +
-		"• «Сменить номер» / «Отвязать» / /logout — отвязка; затем снова отправьте контакт и при необходимости выберите карточку\n" +
-		"• «Включить уведомления» / «Отключить уведомления» — служебные сообщения о записи для текущей карточки\n" +
-		"• «Отписаться от акций» — отключить рекламные сообщения\n" +
-		"• «Помощь», «ПОМОЩЬ» / /help / справка / команды — эта справка\n\n" +
-		"Напоминания и уведомления о записи приходят только для привязанного профиля и только если для этой карточки разрешены сообщения."
+	contactButton      = maxclient.ContactButtonText
+	contactGreeting    = "Здравствуйте! Я бот сети клиник МедКвадрат.\n\nЧтобы получать сообщения о записи, подтвердите номер кнопкой ниже.\n\nПосле привязки: «Помощь», «Мои карты», «Сменить номер»."
+	contactTypedPhone  = "Чтобы подтвердить номер, нажмите кнопку „Поделиться контактом“ ниже"
+	contactNotOwn      = "Отправьте, пожалуйста, свой контакт кнопкой ниже"
+	contactNotFound    = "По этому номеру не нашли пациента. Обратитесь в регистратуру: +7 (499) 288-88-14"
+	cardsAccessRevoked = "Профиль для входа больше не найден на подтверждённом номере.\n" +
+		"Карты по этому номеру не показываем.\n" +
+		"Напишите «Сменить номер» и подтвердите контакт ещё раз."
+	helpButtonLabel  = "ПОМОЩЬ"
+	helpCallbackOpen = "help:open"
+	helpText         = "Я бот клиник МедКвадрат. Здесь — напоминания о записи в расписание.\n\n" +
+		"Как начать:\n" +
+		"• Нажмите «Поделиться контактом» — привяжем ваш номер к карте в клинике.\n" +
+		"• Если на номере несколько взрослых карт, выберите свою по ФИО и году рождения.\n\n" +
+		"Что можно написать:\n" +
+		"• «Мои карты» — какие профили на номере, что для входа, что только для уведомлений о ребёнке\n" +
+		"• «Сменить номер» / «Отвязать» / /logout — отвязать профиль и привязать другой\n" +
+		"• «Включить уведомления» / «Отключить уведомления» — служебные сообщения о записи\n" +
+		"• «Отписаться от акций» — без рекламных сообщений\n" +
+		"• «Помощь» / /help — эта справка\n\n" +
+		"Анализы и PDF обследований смотрите в личном кабинете на сайте.\n" +
+		"Сообщения о записи приходят только если для карты это разрешено."
 )
 
 func helpInlineKeyboard() [][]maxclient.CallbackButton {
@@ -42,18 +47,25 @@ func (h *Handler) sendHelp(ctx context.Context, chatID int64) error {
 	return h.max.SendMessageWithKeyboard(ctx, chatID, false, helpText, helpInlineKeyboard())
 }
 
+func (h *Handler) sendHelpToUser(ctx context.Context, userID int64) error {
+	return h.max.SendMessageWithKeyboard(ctx, userID, true, helpText, helpInlineKeyboard())
+}
+
 func (h *Handler) sendLinkedGreeting(ctx context.Context, chatID int64, text string) error {
 	return h.max.SendMessageWithKeyboard(ctx, chatID, false, text, helpInlineKeyboard())
 }
 
-func (h *Handler) onHelpCallback(ctx context.Context, callbackID string, chatID int64) error {
+func (h *Handler) onHelpCallback(ctx context.Context, callbackID string, chatID, userID int64) error {
 	if err := h.max.AnswerCallback(ctx, callbackID, ""); err != nil {
 		return err
 	}
-	if chatID == 0 {
-		return nil
+	if chatID != 0 {
+		return h.sendHelp(ctx, chatID)
 	}
-	return h.sendHelp(ctx, chatID)
+	if userID != 0 {
+		return h.sendHelpToUser(ctx, userID)
+	}
+	return nil
 }
 
 func (h *Handler) today() time.Time {

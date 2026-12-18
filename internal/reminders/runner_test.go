@@ -15,15 +15,18 @@ import (
 )
 
 type fakeDueGateway struct {
-	err          error
-	bookingErr   error
-	rows         []gateway.DueReminder
-	calls        int
-	bookingCalls int
-	lastPatients []int64
-	onBooking    func(id int64, row gateway.DueReminder) gateway.DueReminder
-	byPhone      map[string][]gateway.Patient
-	onSearch     func(phone string)
+	err            error
+	bookingErr     error
+	rows           []gateway.DueReminder
+	calls          int
+	bookingCalls   int
+	lastPatients   []int64
+	onBooking      func(id int64, row gateway.DueReminder) gateway.DueReminder
+	byPhone        map[string][]gateway.Patient
+	onSearch       func(phone string)
+	membershipGone bool
+	searchErr      error
+	failPhoneOnce  string
 }
 
 func (f *fakeDueGateway) DueReminders(ctx context.Context, from, to time.Time, patientIDs []int64) ([]gateway.DueReminder, error) {
@@ -55,10 +58,32 @@ func (f *fakeDueGateway) SearchByPhone(_ context.Context, phone string) ([]gatew
 	if f.onSearch != nil {
 		f.onSearch(phone)
 	}
-	if f.byPhone == nil {
-		return nil, nil
+	if f.failPhoneOnce != "" && phone == f.failPhoneOnce {
+		f.failPhoneOnce = ""
+		return nil, errors.New("search down")
 	}
-	return f.byPhone[phone], nil
+	if f.searchErr != nil {
+		return nil, f.searchErr
+	}
+	if f.membershipGone {
+		return []gateway.Patient{}, nil
+	}
+	if f.byPhone != nil {
+		return f.byPhone[phone], nil
+	}
+	seen := map[int64]struct{}{}
+	var out []gateway.Patient
+	for _, row := range f.rows {
+		if row.PatientID <= 0 {
+			continue
+		}
+		if _, ok := seen[row.PatientID]; ok {
+			continue
+		}
+		seen[row.PatientID] = struct{}{}
+		out = append(out, gateway.Patient{PatientID: int(row.PatientID), BirthDate: "1990-01-01"})
+	}
+	return out, nil
 }
 
 type fakeMessenger struct {
@@ -88,7 +113,12 @@ func TestRunner_Tick_GatewayErrorDoesNotPanic(t *testing.T) {
 	defer store.Close()
 	_ = store.LinkVerified(42, 6789, "79991234567", "Иванова", time.Now())
 
-	gw := &fakeDueGateway{err: errors.New("gateway down")}
+	gw := &fakeDueGateway{
+		err: errors.New("gateway down"),
+		byPhone: map[string][]gateway.Patient{
+			"79991234567": {{PatientID: 6789, BirthDate: "1990-01-01"}},
+		},
+	}
 	msg := &fakeMessenger{}
 
 	r := &Runner{Gateway: gw, Storage: store, Messenger: msg, LinkAllowlist: []int64{6789}, Allowlist: []int64{6789}, Now: func() time.Time {
@@ -186,7 +216,9 @@ func TestRunner_Tick_AllowlistSkipsUnlistedPatient(t *testing.T) {
 
 	_ = store.Link(44, 0, "79990000001", "pending_selection")
 
-	gw := &fakeDueGateway{}
+	gw := &fakeDueGateway{byPhone: map[string][]gateway.Patient{
+		"79991234567": {{PatientID: 6789, BirthDate: "1990-01-01"}},
+	}}
 	msg := &fakeMessenger{}
 	r := &Runner{
 		Gateway:       gw,
@@ -426,5 +458,139 @@ func TestProcessOne_NotificationsDisabledAppearsDuringLiveSearch(t *testing.T) {
 	}
 	if !PatientNotificationsDisabled(6789, mgr.NotificationsDisabledIDs()) {
 		t.Fatal("check=8 policy_not_updated")
+	}
+}
+
+func TestProcessOne_DirectBindingDeniedWhenCardLeavesPhone(t *testing.T) {
+	store, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer store.Close()
+	if err := store.LinkVerified(42, 6789, "79991234567", "A", time.Now()); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	one := 1
+	row := gateway.DueReminder{
+		PlanningID: 77, PatientID: 6789, PatientPhone: "79991234567",
+		MessengerNotify: &one, BotConsentService: "active",
+		Service: "Терапия", DateConsultation: "2026-06-24 10:30", ApptVersion: "v1",
+	}
+	gw := &fakeDueGateway{
+		rows: []gateway.DueReminder{row},
+		byPhone: map[string][]gateway.Patient{
+			"79991234567": {{PatientID: 6789, BirthDate: "1990-01-01"}},
+		},
+	}
+	gw.onBooking = func(_ int64, live gateway.DueReminder) gateway.DueReminder {
+		gw.membershipGone = true
+		return live
+	}
+	msg := &fakeMessenger{}
+	r := &Runner{
+		Gateway: gw, Storage: store, Messenger: msg,
+		LinkAllowlist: []int64{6789}, Allowlist: []int64{6789},
+		Now: func() time.Time { return msk(2026, time.June, 21, 10, 30) },
+	}
+	r.Tick(context.Background())
+	if len(msg.sent) != 0 {
+		t.Fatalf("check=3 direct_membership sent_n=%d", len(msg.sent))
+	}
+	marked, markErr := store.WasReminderSent(77, "d3", 42)
+	if markErr != nil || marked {
+		t.Fatalf("check=4 marked=%t err_class=%t", marked, markErr != nil)
+	}
+}
+
+func TestTick_ExpandSearchErrorRetriesWithoutDuplicate(t *testing.T) {
+	store, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer store.Close()
+	if err := store.LinkVerified(7, 100, "79990000000", "A", time.Now()); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	one := 1
+	row := gateway.DueReminder{
+		PlanningID: 91, PatientID: 100, PatientPhone: "79990000000",
+		MessengerNotify: &one, BotConsentService: "active",
+		Service: "Терапия", DateConsultation: "2026-06-24 10:30", ApptVersion: "v1",
+	}
+	gw := &fakeDueGateway{
+		rows:      []gateway.DueReminder{row},
+		searchErr: errors.New("search down"),
+		byPhone: map[string][]gateway.Patient{
+			"79990000000": {{PatientID: 100, BirthDate: "1990-01-01"}},
+		},
+	}
+	msg := &fakeMessenger{}
+	r := &Runner{
+		Gateway: gw, Storage: store, Messenger: msg,
+		LinkAllowlist: []int64{100}, Allowlist: []int64{100},
+		Now: func() time.Time { return msk(2026, time.June, 21, 10, 30) },
+	}
+	r.Tick(context.Background())
+	marked, markErr := store.WasReminderSent(91, "d3", 7)
+	if markErr != nil || marked || len(msg.sent) != 0 {
+		t.Fatalf("check=3 marked=%t sent_n=%d err_class=%t", marked, len(msg.sent), markErr != nil)
+	}
+	gw.searchErr = nil
+	r.Tick(context.Background())
+	if len(msg.sent) != 1 {
+		t.Fatalf("check=4 retry_sent_n=%d", len(msg.sent))
+	}
+	r.Tick(context.Background())
+	marked, markErr = store.WasReminderSent(91, "d3", 7)
+	if markErr != nil || !marked || len(msg.sent) != 1 {
+		t.Fatalf("check=5 marked=%t sent_n=%d err_class=%t", marked, len(msg.sent), markErr != nil)
+	}
+}
+
+func TestTick_AgeLookupSearchErrorSkipsWithoutMark(t *testing.T) {
+	store, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer store.Close()
+	const linkPhone = "79990000000"
+	const apptPhone = "79990000011"
+	if err := store.LinkVerified(7, 100, linkPhone, "A", time.Now()); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	one := 1
+	row := gateway.DueReminder{
+		PlanningID: 92, PatientID: 100, PatientPhone: apptPhone,
+		MessengerNotify: &one, BotConsentService: "active",
+		Service: "Терапия", DateConsultation: "2026-06-24 10:30", ApptVersion: "v1",
+	}
+	card := gateway.Patient{PatientID: 100, BirthDate: "1990-01-01"}
+	gw := &fakeDueGateway{
+		rows: []gateway.DueReminder{row},
+		byPhone: map[string][]gateway.Patient{
+			linkPhone: {card},
+			apptPhone: {card},
+		},
+		failPhoneOnce: apptPhone,
+	}
+	msg := &fakeMessenger{}
+	r := &Runner{
+		Gateway: gw, Storage: store, Messenger: msg,
+		LinkAllowlist: []int64{100}, Allowlist: []int64{100},
+		Now: func() time.Time { return msk(2026, time.June, 21, 10, 30) },
+	}
+	r.Tick(context.Background())
+	marked, markErr := store.WasReminderSent(92, "d3", 7)
+	if markErr != nil || marked || len(msg.sent) != 0 {
+		t.Fatalf("check=3 marked=%t sent_n=%d err_class=%t", marked, len(msg.sent), markErr != nil)
+	}
+	r.Tick(context.Background())
+	if len(msg.sent) != 1 {
+		t.Fatalf("check=4 retry_sent_n=%d", len(msg.sent))
+	}
+	r.Tick(context.Background())
+	marked, markErr = store.WasReminderSent(92, "d3", 7)
+	if markErr != nil || !marked || len(msg.sent) != 1 {
+		t.Fatalf("check=5 marked=%t sent_n=%d err_class=%t", marked, len(msg.sent), markErr != nil)
 	}
 }

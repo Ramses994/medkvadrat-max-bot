@@ -63,17 +63,16 @@ func (h *Handler) OnMessageCallback(ctx context.Context, u *maxclient.Update) er
 	if u.Message != nil && u.Message.Recipient != nil {
 		chatID = u.Message.Recipient.ChatID
 	}
+	var userID int64
+	if cb.User != nil {
+		userID = cb.User.UserID
+	}
 	if cb.Payload == helpCallbackOpen {
-		return h.onHelpCallback(ctx, cb.CallbackID, chatID)
+		return h.onHelpCallback(ctx, cb.CallbackID, chatID, userID)
 	}
 	callbackID := cb.CallbackID
 	answer := func(text string) error {
 		return h.max.AnswerCallback(ctx, callbackID, text)
-	}
-
-	var userID int64
-	if cb.User != nil {
-		userID = cb.User.UserID
 	}
 	action, planningID, apptVersion, ok := apptconfirm.ParsePayload(cb.Payload)
 	if !ok {

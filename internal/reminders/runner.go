@@ -77,6 +77,7 @@ func (r *Runner) Tick(ctx context.Context) {
 	}
 	targetPatients, err := ExpandAudienceByPhone(ctx, r.Gateway, r.Storage, base, now)
 	if err != nil {
+		// Search failed closed. Do not mark reminders sent; the next tick retries the window.
 		log.Printf("reminders: class=gateway_error op=ExpandAudienceByPhone")
 		return
 	}
@@ -124,10 +125,14 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 		return
 	}
 
-	patientIsMinor := LookupConfirmedMinor(ctx, r.Gateway, appt.PatientPhone, appt.PatientID, now)
-	users, err := RecipientsForPatientNotice(r.Storage, appt.PatientID, appt.PatientPhone, patientIsMinor)
+	patientIsMinor, err := LookupConfirmedMinor(ctx, r.Gateway, appt.PatientPhone, appt.PatientID, now)
 	if err != nil {
-		log.Printf("reminders: class=storage_error op=RecipientsForPatientNotice patient_id=%d", appt.PatientID)
+		log.Printf("reminders: class=receive_error op=LookupConfirmedMinor patient_id=%d", appt.PatientID)
+		return
+	}
+	users, err := RecipientsForPatientNotice(ctx, r.Gateway, r.Storage, appt.PatientID, appt.PatientPhone, patientIsMinor)
+	if err != nil {
+		log.Printf("reminders: class=receive_error op=RecipientsForPatientNotice patient_id=%d", appt.PatientID)
 		return
 	}
 	if len(users) == 0 {
@@ -156,9 +161,9 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			if sent {
 				continue
 			}
-			linked, err := r.Storage.CanReceivePatientNotice(u.UserID, appt.PatientID, appt.PatientPhone, patientIsMinor)
+			linked, err := CanReceivePatientNotice(ctx, r.Gateway, r.Storage, u.UserID, appt.PatientID, appt.PatientPhone, patientIsMinor, r.disabledIDs())
 			if err != nil {
-				log.Printf("reminders: class=storage_error op=CanReceive user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
+				log.Printf("reminders: class=receive_error op=CanReceive user_id=%d planning_id=%d", u.UserID, appt.PlanningID)
 				continue
 			}
 			if !linked {
@@ -178,20 +183,23 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 				log.Printf("skip planning=%d patient=%d reason=excluded_service", appt.PlanningID, appt.PatientID)
 				continue
 			}
-			// Fresh recipient rights from live booking (may SearchByPhone) — not the DueReminders snapshot.
-			liveMinor := LookupConfirmedMinor(ctx, r.Gateway, live.PatientPhone, live.PatientID, now)
-			okRecv, err := r.Storage.CanReceivePatientNotice(u.UserID, live.PatientID, live.PatientPhone, liveMinor)
+			// Fresh recipient rights from live booking, including direct-link phone membership.
+			liveMinor, err := LookupConfirmedMinor(ctx, r.Gateway, live.PatientPhone, live.PatientID, now)
 			if err != nil {
-				log.Printf("reminders: class=storage_error op=CanReceiveLive user_id=%d planning_id=%d", u.UserID, live.PlanningID)
+				log.Printf("reminders: class=receive_error op=LookupConfirmedMinor planning_id=%d user_id=%d", live.PlanningID, u.UserID)
+				continue
+			}
+			okRecv, err := CanReceivePatientNotice(ctx, r.Gateway, r.Storage, u.UserID, live.PatientID, live.PatientPhone, liveMinor, r.disabledIDs())
+			if err != nil {
+				log.Printf("reminders: class=receive_error op=CanReceiveLive user_id=%d planning_id=%d", u.UserID, live.PlanningID)
 				continue
 			}
 			if !okRecv {
+				if PatientNotificationsDisabled(live.PatientID, r.disabledIDs()) {
+					log.Printf("skip planning=%d patient=%d reason=notifications_disabled", live.PlanningID, live.PatientID)
+					continue
+				}
 				log.Printf("skip planning=%d user=%d reason=recipient_stale", live.PlanningID, u.UserID)
-				continue
-			}
-			// Final notifications_disabled gate: after all network/search/recipient checks, immediately before send.
-			if r.Policy != nil && r.Policy.Ready() && PatientNotificationsDisabled(live.PatientID, r.Policy.NotificationsDisabledIDs()) {
-				log.Printf("skip planning=%d patient=%d reason=notifications_disabled", live.PlanningID, live.PatientID)
 				continue
 			}
 			if err := r.Messenger.SendToUser(ctx, u.UserID, text, appt.PlanningID, appt.ApptVersion); err != nil {
@@ -203,6 +211,15 @@ func (r *Runner) processOne(ctx context.Context, appt *gateway.DueReminder, now 
 			}
 		}
 	}
+}
+
+// disabledIDs is the notifications_disabled list once policy is ready.
+// CanReceivePatientNotice uses the same list and returns false when the patient is on it.
+func (r *Runner) disabledIDs() []int64 {
+	if r == nil || r.Policy == nil || !r.Policy.Ready() {
+		return nil
+	}
+	return r.Policy.NotificationsDisabledIDs()
 }
 
 // Start runs the reminder ticker until ctx is cancelled.

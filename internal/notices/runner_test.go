@@ -15,12 +15,17 @@ import (
 )
 
 type fakeGW struct {
-	calls      int
-	ids        []int64
-	pages      []gateway.NewBookingsPage
-	live       map[int64]gateway.BookingSnapshot
-	bookingErr error
-	statusFor  func(planningID int64) int
+	calls           int
+	ids             []int64
+	pages           []gateway.NewBookingsPage
+	live            map[int64]gateway.BookingSnapshot
+	bookingErr      error
+	statusFor       func(planningID int64) int
+	byPhone         map[string][]gateway.Patient
+	searchErr       error
+	searchCalls     int
+	searchFailAfter int
+	failPhoneOnce   string
 }
 
 func (f *fakeGW) NewBookings(_ context.Context, patientIDs []int64, cursor *gateway.BookingCursor, limit int) (gateway.NewBookingsPage, error) {
@@ -59,8 +64,42 @@ func (f *fakeGW) BookingByPlanningID(_ context.Context, planningID int64) (gatew
 	return gateway.BookingSnapshot{}, &gateway.Error{Op: "booking", Status: 404, Code: "NOT_FOUND"}
 }
 
-func (f *fakeGW) SearchByPhone(_ context.Context, _ string) ([]gateway.Patient, error) {
-	return nil, nil
+func (f *fakeGW) SearchByPhone(_ context.Context, phone string) ([]gateway.Patient, error) {
+	if f.searchErr != nil {
+		return nil, f.searchErr
+	}
+	if f.failPhoneOnce != "" && phone == f.failPhoneOnce {
+		f.failPhoneOnce = ""
+		return nil, errors.New("search down")
+	}
+	f.searchCalls++
+	if f.searchFailAfter > 0 && f.searchCalls > f.searchFailAfter {
+		return nil, errors.New("search down")
+	}
+	if f.byPhone != nil {
+		return f.byPhone[phone], nil
+	}
+	seen := map[int64]struct{}{}
+	var out []gateway.Patient
+	add := func(id int64) {
+		if id <= 0 {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, gateway.Patient{PatientID: int(id), BirthDate: "1990-01-01"})
+	}
+	for _, p := range f.pages {
+		for _, it := range p.Items {
+			add(it.PatientID)
+		}
+	}
+	for _, s := range f.live {
+		add(s.PatientID)
+	}
+	return out, nil
 }
 
 type fakeSend struct {
@@ -169,7 +208,11 @@ func TestAudienceOver500Skipped(t *testing.T) {
 		allow[i] = id
 		_ = st.LinkVerified(id, id, "79990000000", "A", time.Now())
 	}
-	gw := &fakeGW{}
+	pats := make([]gateway.Patient, len(allow))
+	for i, id := range allow {
+		pats[i] = gateway.Patient{PatientID: int(id), BirthDate: "1990-01-01"}
+	}
+	gw := &fakeGW{byPhone: map[string][]gateway.Patient{"79990000000": pats}}
 	r := &Runner{
 		Gateway: gw, Storage: st, Sender: &fakeSend{},
 		LinkAllow: allow, ReminderAllow: allow,
@@ -479,5 +522,132 @@ func TestOutboxEightFailuresDropped(t *testing.T) {
 	}
 	if send.n != 0 {
 		t.Fatal("no successful sends")
+	}
+}
+
+func TestEnqueue_SearchErrorKeepsCursorThenDeliversOnce(t *testing.T) {
+	st, err := storage.New(t.TempDir() + "/b.db")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer st.Close()
+	now := time.Date(2026, 6, 23, 12, 0, 0, 0, reminders.MoscowLocation())
+	if err := st.LinkVerified(7, 100, "79990000000", "A", now); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	cur, err := storage.EncodeCursor("2026-06-23 10:00:00.000", 0)
+	if err != nil {
+		t.Fatalf("check=3 cursor_class=%t", err != nil)
+	}
+	if err := st.SetKV(storage.BookingNoticeCursorKey, cur); err != nil {
+		t.Fatalf("check=4 kv_class=%t", err != nil)
+	}
+	row := consentRow(91, 100)
+	row.PatientPhone = "79990000000"
+	gw := &fakeGW{
+		pages: []gateway.NewBookingsPage{{
+			Items:      []gateway.NewBooking{row},
+			NextCursor: &gateway.BookingCursor{CreatedAt: row.CreatedAt, PlanningID: row.PlanningID},
+		}},
+		byPhone: map[string][]gateway.Patient{
+			"79990000000": {{PatientID: 100, BirthDate: "1990-01-01"}},
+		},
+		searchFailAfter: 1,
+	}
+	send := &fakeSend{}
+	r := &Runner{
+		Gateway: gw, Storage: st, Sender: send,
+		LinkAllow: []int64{100}, ReminderAllow: []int64{100},
+		Now: func() time.Time { return now },
+	}
+	r.Tick(context.Background())
+	got, err := st.GetKV(storage.BookingNoticeCursorKey)
+	if err != nil || got != cur {
+		t.Fatalf("check=5 cursor_held moved=%t err_class=%t", got != cur, err != nil)
+	}
+	if _, _, _, lookErr := st.OutboxLookup(91, 7); lookErr == nil {
+		t.Fatal("check=6 enqueued_during_search_error")
+	}
+	if send.n != 0 {
+		t.Fatalf("check=7 sent_during_search_error n=%d", send.n)
+	}
+	gw.searchFailAfter = 0
+	r.Tick(context.Background())
+	if send.n != 1 {
+		t.Fatalf("check=8 delivered_once n=%d", send.n)
+	}
+	status, _, _, err := st.OutboxLookup(91, 7)
+	if err != nil || status != "sent" {
+		t.Fatalf("check=9 status=%s err_class=%t", status, err != nil)
+	}
+	r.Tick(context.Background())
+	if send.n != 1 {
+		t.Fatalf("check=10 duplicate n=%d", send.n)
+	}
+}
+
+func TestEnqueue_AgeLookupSearchErrorKeepsCursorThenDeliversOnce(t *testing.T) {
+	st, err := storage.New(t.TempDir() + "/b.db")
+	if err != nil {
+		t.Fatalf("check=1 storage_class=%t", err != nil)
+	}
+	defer st.Close()
+	now := time.Date(2026, 6, 23, 12, 0, 0, 0, reminders.MoscowLocation())
+	const linkPhone = "79990000000"
+	const apptPhone = "79990000011"
+	if err := st.LinkVerified(7, 100, linkPhone, "A", now); err != nil {
+		t.Fatalf("check=2 link_class=%t", err != nil)
+	}
+	cur, err := storage.EncodeCursor("2026-06-23 10:00:00.000", 0)
+	if err != nil {
+		t.Fatalf("check=3 cursor_class=%t", err != nil)
+	}
+	if err := st.SetKV(storage.BookingNoticeCursorKey, cur); err != nil {
+		t.Fatalf("check=4 kv_class=%t", err != nil)
+	}
+	row := consentRow(92, 100)
+	row.PatientPhone = apptPhone
+	card := gateway.Patient{PatientID: 100, BirthDate: "1990-01-01"}
+	gw := &fakeGW{
+		pages: []gateway.NewBookingsPage{{
+			Items:      []gateway.NewBooking{row},
+			NextCursor: &gateway.BookingCursor{CreatedAt: row.CreatedAt, PlanningID: row.PlanningID},
+		}},
+		byPhone: map[string][]gateway.Patient{
+			linkPhone: {card},
+			apptPhone: {card},
+		},
+		// Age lookup searches the appointment phone. Expand and direct membership use the link phone.
+		// One failure there must not enqueue; a later success of that phone still delivers once.
+		failPhoneOnce: apptPhone,
+	}
+	send := &fakeSend{}
+	r := &Runner{
+		Gateway: gw, Storage: st, Sender: send,
+		LinkAllow: []int64{100}, ReminderAllow: []int64{100},
+		Now: func() time.Time { return now },
+	}
+	r.Tick(context.Background())
+	got, err := st.GetKV(storage.BookingNoticeCursorKey)
+	if err != nil || got != cur {
+		t.Fatalf("check=5 cursor_held moved=%t err_class=%t", got != cur, err != nil)
+	}
+	if _, _, _, lookErr := st.OutboxLookup(92, 7); lookErr == nil {
+		t.Fatal("check=6 enqueued_during_age_lookup_error")
+	}
+	if send.n != 0 {
+		t.Fatalf("check=7 sent_during_age_lookup_error n=%d", send.n)
+	}
+	r.Tick(context.Background())
+	if send.n != 1 {
+		t.Fatalf("check=8 delivered_once n=%d", send.n)
+	}
+	status, _, _, err := st.OutboxLookup(92, 7)
+	if err != nil || status != "sent" {
+		t.Fatalf("check=9 status=%s err_class=%t", status, err != nil)
+	}
+	r.Tick(context.Background())
+	if send.n != 1 {
+		t.Fatalf("check=10 duplicate n=%d", send.n)
 	}
 }
