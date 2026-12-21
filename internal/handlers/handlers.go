@@ -37,6 +37,7 @@ type Handler struct {
 	ServiceVersion string
 	AdsVersion     string
 	Now            func() time.Time
+	SeasonalNY     bool
 }
 
 func (h *Handler) effectiveLinkAllow() linkallow.Set {
@@ -134,7 +135,7 @@ func (h *Handler) OnMessageCreated(ctx context.Context, u *maxclient.Update) err
 	}
 
 	lowerText := strings.ToLower(text)
-	if isHelpCommand(lowerText) {
+	if isHelpCommand(text) {
 		return h.sendHelp(ctx, chatID)
 	}
 	if lowerText == "/logout" || lowerText == "сменить номер" || lowerText == "отвязать" {
@@ -203,15 +204,23 @@ func (h *Handler) sendWelcome(ctx context.Context, chatID int64, link *storage.U
 		if name == "" {
 			name = "пациент"
 		}
-		return h.sendLinkedGreeting(ctx, chatID, fmt.Sprintf(
+		greet := fmt.Sprintf(
 			"Здравствуйте, %s!\n"+
 				"Я пришлю напоминания о вашей записи в расписание.\n"+
 				"«Мои карты» — какие профили на номере и куда идут уведомления.\n"+
 				"Справка: «Помощь» или /help.\n"+
 				"(Сменить профиль — «Сменить номер»)",
-			name))
+			name)
+		if h.SeasonalNY {
+			greet += "\n\n" + seasonalGreeting
+		}
+		return h.sendLinkedGreeting(ctx, chatID, greet)
 	}
-	return h.askContact(ctx, chatID, contactGreeting)
+	greet := contactGreeting
+	if h.SeasonalNY {
+		greet += "\n\n" + seasonalGreeting
+	}
+	return h.askContact(ctx, chatID, greet)
 }
 
 // ===== Авторизация и Выбор пациента =====
@@ -482,7 +491,7 @@ func parseBirthDate(text string, loc *time.Location) (time.Time, bool) {
 func (h *Handler) handleAuthenticated(ctx context.Context, chatID int64, link *storage.UserLink, text string) error {
 	lower := strings.ToLower(text)
 	switch {
-	case isHelpCommand(lower):
+	case isHelpCommand(text):
 		return h.sendHelp(ctx, chatID)
 	case isCardsCommand(lower):
 		return h.sendLinkedCards(ctx, chatID, link)
@@ -501,10 +510,10 @@ func (h *Handler) handleAuthenticated(ctx context.Context, chatID int64, link *s
 	}
 }
 
-func isHelpCommand(lower string) bool {
-	switch strings.TrimSpace(lower) {
-	case "/help", "help", "помощь", "справка", "команды":
-		// «ПОМОЩЬ» → «помощь» after ToLower.
+func isHelpCommand(text string) bool {
+	norm := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(text)), " "))
+	switch norm {
+	case "/help", "help", "помощь", "справка", "команды", "помощь.":
 		return true
 	default:
 		return false
