@@ -75,14 +75,14 @@ func TestHelpCommand_BeforeAndAfterLink(t *testing.T) {
 		t.Fatalf("check=1 class=%s", handlerErrClass(err))
 	}
 	help := msg.messages[0]
-	needs := []string{"/help", "Мои карты", "Включить уведомления", "Отключить уведомления", "Отписаться от акций", "Поделиться контактом", "году рождения", "записи"}
+	needs := []string{"/help", "Мои карты", "Уведомления", "Акции", "Сменить номер", "lk.medkvadrat.ru"}
 	for i, need := range needs {
 		if !strings.Contains(help, need) {
 			t.Fatalf("check=%d class=help_missing found=false", i+2)
 		}
 	}
-	if strings.Contains(help, "Мои анализы") {
-		t.Fatal("check=10 class=lab_advert found=true")
+	if strings.Contains(help, "Мои анализы") || strings.Contains(help, "/logout") || strings.Contains(help, "семейная карта") {
+		t.Fatal("check=10 class=help_artifact found=true")
 	}
 	if !helpKeyboardPresent(msg) {
 		t.Fatalf("check=11 class=help_keyboard found=%t", false)
@@ -143,7 +143,7 @@ func TestHelpCallback_OpenSendsHelp(t *testing.T) {
 	if err := h.OnMessageCallback(context.Background(), u); err != nil {
 		t.Fatalf("check=2 class=%s", handlerErrClass(err))
 	}
-	helpOK := len(fm.messages) == 1 && strings.Contains(fm.messages[0], "/help")
+	helpOK := len(fm.messages) == 1 && strings.Contains(fm.messages[0], "Мои карты")
 	if !helpOK {
 		t.Fatalf("check=3 class=help_callback messages_n=%d ok=%t", len(fm.messages), helpOK)
 	}
@@ -315,6 +315,35 @@ func TestHandleAuthentication_GatewayError_NoRawLeakInLogs(t *testing.T) {
 		if strings.Contains(out, leak) {
 			t.Fatalf("check=%d class=pii_in_log found=%t", i+3, true)
 		}
+	}
+}
+
+func TestHelpTriggers_SpacesAndSeasonFlag(t *testing.T) {
+	h, _ := testHandler(t, []int64{10}, &fakeGW{})
+	msg := &fakeMax{}
+	h.max = msg
+
+	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "  Помощь  ")); err != nil {
+		t.Fatalf("check=1 class=%s", handlerErrClass(err))
+	}
+	if len(msg.messages) != 1 || !strings.Contains(msg.messages[0], "Мои карты") {
+		t.Fatalf("check=2 class=help_spaces messages_n=%d", len(msg.messages))
+	}
+	if strings.Contains(msg.messages[0], "С Новым годом!") {
+		t.Fatal("check=3 class=season_off found=true")
+	}
+
+	h.SeasonalNY = true
+	msg.messages = nil
+	if err := h.OnMessageCreated(context.Background(), textUpdate(7, "/help")); err != nil {
+		t.Fatalf("check=4 class=%s", handlerErrClass(err))
+	}
+	seasonOK := len(msg.messages) == 1 &&
+		strings.Contains(msg.messages[0], "С Новым годом!") &&
+		strings.Contains(msg.messages[0], "Каширка") &&
+		!strings.Contains(msg.messages[0], "наступающим")
+	if !seasonOK {
+		t.Fatalf("check=5 class=season_on ok=%t messages_n=%d", seasonOK, len(msg.messages))
 	}
 }
 

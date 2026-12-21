@@ -27,6 +27,7 @@ type Config struct {
 	ConsentServiceVersion     string
 	ConsentAdsVersion         string
 	ContactDebug              bool
+	SeasonalNY                bool
 
 	InternalListen   string
 	BotInternalToken string
@@ -82,6 +83,7 @@ func Load() (*Config, error) {
 	cfg.ConsentServiceVersion = envDefault("BOT_CONSENT_SERVICE_VERSION", "service-v1")
 	cfg.ConsentAdsVersion = envDefault("BOT_CONSENT_ADS_VERSION", "ads-v1")
 	cfg.ContactDebug = envBoolDefaultFalse("MAX_CONTACT_DEBUG", false)
+	cfg.SeasonalNY = envBoolDefaultFalse("SEASONAL_NY", false)
 	cfg.InternalListen = envDefault("INTERNAL_LISTEN", ":8081")
 	cfg.BotInternalToken = strings.TrimSpace(os.Getenv("BOT_INTERNAL_TOKEN"))
 

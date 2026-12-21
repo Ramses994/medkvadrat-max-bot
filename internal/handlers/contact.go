@@ -23,18 +23,19 @@ const (
 		"Напишите «Сменить номер» и подтвердите контакт ещё раз."
 	helpButtonLabel  = "ПОМОЩЬ"
 	helpCallbackOpen = "help:open"
-	helpText         = "Я бот клиник МедКвадрат. Здесь — напоминания о записи в расписание.\n\n" +
-		"Как начать:\n" +
-		"• Нажмите «Поделиться контактом» — привяжем ваш номер к карте в клинике.\n" +
-		"• Если на номере несколько взрослых карт, выберите свою по ФИО и году рождения.\n\n" +
-		"Что можно написать:\n" +
-		"• «Мои карты» — какие профили на номере, что для входа, что только для уведомлений о ребёнке\n" +
-		"• «Сменить номер» / «Отвязать» / /logout — отвязать профиль и привязать другой\n" +
-		"• «Включить уведомления» / «Отключить уведомления» — служебные сообщения о записи\n" +
-		"• «Отписаться от акций» — без рекламных сообщений\n" +
-		"• «Помощь» / /help — эта справка\n\n" +
-		"Анализы и PDF обследований смотрите в личном кабинете на сайте.\n" +
-		"Сообщения о записи приходят только если для карты это разрешено."
+	helpText         = "Я бот клиник МедКвадрат. Напоминания о записи в расписание.\n\n" +
+		"• «Мои карты» — посмотреть профили на вашем номере\n" +
+		"• «Уведомления» — включить или отключить напоминания о записи\n" +
+		"• «Акции» — отписаться от рекламных рассылок\n" +
+		"• «Сменить номер» — отвязать текущий профиль\n\n" +
+		"Анализы и PDF обследований — в Личном кабинете на сайте (lk.medkvadrat.ru).\n" +
+		"Справка: «Помощь» или /help."
+	seasonalGreeting = "🎄 С Новым годом! Желаем здоровья вам и вашим близким."
+	seasonalSchedule = "График работы в праздники (31.12 – 10.01):\n" +
+		"• Каширка: 31.12 до 15:00, 01.01 — вых., 02–10.01 10:00–18:00\n" +
+		"• Ландышевая: 31.12 до 14:00, 01–02.01 — вых., 03–10.01 10:00–18:00\n" +
+		"• Воротынская: 31.12 до 15:00, 01.01 — вых., 02–10.01 10:00–18:00\n" +
+		"Тел.: +7 (499) 288-88-14"
 )
 
 func helpInlineKeyboard() [][]maxclient.CallbackButton {
@@ -43,12 +44,20 @@ func helpInlineKeyboard() [][]maxclient.CallbackButton {
 	}}
 }
 
+func (h *Handler) helpBody() string {
+	text := helpText
+	if h != nil && h.SeasonalNY {
+		text += "\n\n" + seasonalGreeting + "\n\n" + seasonalSchedule
+	}
+	return text
+}
+
 func (h *Handler) sendHelp(ctx context.Context, chatID int64) error {
-	return h.max.SendMessageWithKeyboard(ctx, chatID, false, helpText, helpInlineKeyboard())
+	return h.max.SendMessageWithKeyboard(ctx, chatID, false, h.helpBody(), helpInlineKeyboard())
 }
 
 func (h *Handler) sendHelpToUser(ctx context.Context, userID int64) error {
-	return h.max.SendMessageWithKeyboard(ctx, userID, true, helpText, helpInlineKeyboard())
+	return h.max.SendMessageWithKeyboard(ctx, userID, true, h.helpBody(), helpInlineKeyboard())
 }
 
 func (h *Handler) sendLinkedGreeting(ctx context.Context, chatID int64, text string) error {
